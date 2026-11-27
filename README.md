@@ -93,6 +93,14 @@ first server is federated with room `muc4` on the second (`muc2` joins `muc4`, i
 `muc3` are not federated. The SQL overlay `src/test/resources/docker/federation/fmuc.sql` sets this up, with the values
 that the admin console's Federation page of a room stores.
 
+The servers reach each other through the relay (see "Breaking connections between the servers"), so that
+`FmucResilienceIT` can take the link between them down, but without Stream Management on the server-to-server
+connections, which is how Openfire is configured by default: what FMUC does when the link breaks is then not hidden by
+the server-to-server layer resuming the stream. `FmucResilienceIT` also stops and starts a server, and changes the
+federation settings of a room and the system property `xmpp.muc.room.fmuc.enabled` through each server's admin console
+(`AdminConsole`), as these cannot be changed over XMPP. Each of its tests restores what it changed afterwards, whether it
+passed or not.
+
 The FMUC run also installs the [Monitoring plugin](https://github.com/igniterealtime/openfire-monitoring-plugin) on
 both servers, as it provides Message Archive Management ([XEP-0313](https://xmpp.org/extensions/xep-0313.html)) on MUC
 rooms, with which `FmucHistoryIT` searches the history of the federated rooms. The profile copies the version that the
@@ -147,11 +155,15 @@ Server 2 (xmpp2.localhost.example):
 - **Skip a test of a feature that older Openfire versions don't have.** Openfire's maintenance branches (5.0 and 5.1)
   run this repository's tests in their CI too, so such a test must skip itself on those versions, with the reason, as
   `StreamManagementFederationIT` does: it checks the version that the server reports (XEP-0092).
-- **Breaking connections between the servers.** In the Stream Management configuration, each server reaches the other
-  through a relay: a [Toxiproxy](https://github.com/Shopify/toxiproxy) container (`openfire-s2s-relay`), which joins the
-  network of the `xmpp1` container as `s2s-relay` and reaches the servers by their Compose service names.
-  `FederatedTestEnvironment` defines its settings, and lets a test make it drop what it relays
-  (`dropRelayed`) or break the connections through it (`breakRelayedConnections`).
+- **Breaking connections between the servers.** In the Stream Management and FMUC configurations, each server reaches
+  the other, and the other's conference service, through a relay: a [Toxiproxy](https://github.com/Shopify/toxiproxy)
+  container (`openfire-s2s-relay`), which joins the network of the `xmpp1` container as `s2s-relay` and reaches the
+  servers by their Compose service names. `FederatedTestEnvironment` defines its settings (the system property
+  `openfire.it.s2s-relay` enables it without Stream Management), and lets a test make it drop what it relays
+  (`dropRelayed`), break the connections through it (`breakRelayedConnections`), or take the link down and up again
+  (`cutRelay`, `restoreRelay`).
+- **Restarting a server.** `FederatedTestEnvironment.stopServer` and `startServer` stop and start one server's
+  container, which keeps its files and its database, and wait until it accepts client connections again.
 
 
 ### Keeping Up to Date

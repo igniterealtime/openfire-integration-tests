@@ -1,0 +1,544 @@
+package org.igniterealtime.openfire.integration.federation;
+
+import org.jivesoftware.smack.tcp.XMPPTCPConnection;
+import org.jivesoftware.smackx.muc.MucEnterConfiguration;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.Tag;
+import org.junit.jupiter.api.Test;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+
+import static org.igniterealtime.openfire.integration.federation.FederatedTestEnvironment.*;
+
+/**
+ * Integration tests of how FMUC (XEP-0289, federated MUC) recovers when something interrupts it: the link between the
+ * servers goes down and comes back, a server is restarted, federation is switched off and on again (on the room, or for
+ * the whole server), and a client drops its connection without leaving the room.
+ *
+ * Each test first puts one user in each federated room and waits until messages cross in both directions
+ * ({@link #federate()}). What a test changes is undone after it, whether it passed or not ({@link #restore()}): the
+ * link is brought back up, a stopped server is started again, the system property is set back, and federation of both
+ * rooms is switched off and on again in the admin console once their users have left, which clears what each server
+ * remembers of the federation, so that a test that leaves the federation broken does not break the tests that follow.
+ *
+ * Several of these tests fail on Openfire 5.2.0 and earlier, as FMUC is an experimental feature with known defects
+ * (OF-2947, OF-2908, OF-2909). Each failure message says what a user expected and what they saw. The tests also log
+ * what the users saw while the federation was interrupted, in lines that start with "Observed:", for the record.
+ */
+@Tag("fmuc")
+public class FmucResilienceIT extends BaseFmucIT {
+    private static final Logger logger = LoggerFactory.getLogger(FmucResilienceIT.class);
+
+    // The system property that switches FMUC on and off for a whole server.
+    private static final String FMUC_ENABLED_PROPERTY = "xmpp.muc.room.fmuc.enabled";
+
+    // Time for messages to cross again after the link is restored, a server is back, or federation is switched on
+    // again. Openfire opens a new server-to-server connection when it next has a stanza for the other server, which
+    // takes a second or two in this environment, and nothing in FMUC waits for a timer, so a minute allows for several
+    // attempts. Probes are sent in both directions throughout, as a busy room would.
+    private static final Duration RECOVERY_TIMEOUT = Duration.ofSeconds(60);
+
+    // Time between cutting the link and sending during the break, for both servers to see their connections close.
+    private static final Duration BREAK_SETTLE = Duration.ofSeconds(3);
+
+    // How long the link stays down after the messages are sent during the break. Each server is refused at once when it
+    // tries to connect to the other, so this is ample time for each to try, and fail, to deliver what was sent.
+    private static final Duration BREAK_DURATION = Duration.ofSeconds(15);
+
+    // How long the user on the server that stays up is watched, after the other server stops, for the occupants of the
+    // other server to leave. A server that is shut down closes its server-to-server connections as it stops.
+    private static final Duration SERVER_DOWN_OBSERVATION = Duration.ofSeconds(30);
+
+    // How long the users are watched while federation is switched off.
+    private static final Duration SWITCHED_OFF_OBSERVATION = Duration.ofSeconds(10);
+
+    // How many messages of history a user who rejoins after a restart asks for: enough for every message of a test.
+    private static final int REJOIN_HISTORY_STANZAS = 50;
+
+    private static final AdminConsole CONSOLE_1 = new AdminConsole(XMPP1_ADMIN_CONSOLE_PORT);
+    private static final AdminConsole CONSOLE_2 = new AdminConsole(XMPP2_ADMIN_CONSOLE_PORT);
+
+    /**
+     * One side of the federation: a server, its federated room and the room that it joins (if any), the user who joins
+     * it, a second user of the same server, and the server's admin console.
+     */
+    private record Side(String description, int port, String domain, String room, String outboundPeer,
+                        String user, String otherUser, AdminConsole console) {
+        String where() {
+            return room.substring(0, room.indexOf('@')) + " on " + description;
+        }
+    }
+
+    private static final Side FIRST = new Side("the first server", XMPP1_PORT, XMPP1_DOMAIN, FEDERATED_ROOM_1, FEDERATED_ROOM_2, USER_1, USER_2, CONSOLE_1);
+    private static final Side SECOND = new Side("the second server", XMPP2_PORT, XMPP2_DOMAIN, FEDERATED_ROOM_2, null, USER_4, USER_3, CONSOLE_2);
+
+    /**
+     * One user in each federated room, with federation between the rooms carrying messages in both directions.
+     */
+    private record Federated(Occupant first, Occupant second) {
+        Occupant on(Side side) {
+            return side == FIRST ? first : second;
+        }
+    }
+
+    /**
+     * Whether probes sent in each direction were seen on the other side.
+     */
+    private record Crossing(boolean firstToSecond, boolean secondToFirst) {
+        boolean both() {
+            return firstToSecond && secondToFirst;
+        }
+    }
+
+    // What a test changed, for restore() to undo.
+    private boolean relayCut;
+    private final Set<Side> propertySwitchedOff = new HashSet<>();
+
+    // --- The link between the servers goes down and comes back (OF-2947) -----------------------------------------
+
+    /**
+     * After the link between the servers has been down, with a message sent on each side during the break, and is
+     * restored, a new message sent in either room is seen in the other.
+     */
+    @Test
+    void newMessagesCrossAfterLinkBetweenServersIsRestored() throws Exception {
+        // Arrange
+        final Federated federated = federate();
+
+        // Act
+        breakLinkAndSendOnEachSide(federated);
+        final Crossing crossing = awaitCrossing(federated.first(), federated.second(), RECOVERY_TIMEOUT);
+
+        // Assert
+        Assertions.assertAll(
+                () -> Assertions.assertTrue(crossing.firstToSecond(), "After the link between the servers was down for "
+                        + (BREAK_SETTLE.plus(BREAK_DURATION)).toSeconds() + " seconds and was restored, a user in "
+                        + SECOND.where() + " expected to see new messages that " + federated.first().nickname + " sent in "
+                        + FIRST.where() + ", but saw none of those sent over " + RECOVERY_TIMEOUT.toSeconds() + " seconds."),
+                () -> Assertions.assertTrue(crossing.secondToFirst(), "After the link between the servers was down for "
+                        + (BREAK_SETTLE.plus(BREAK_DURATION)).toSeconds() + " seconds and was restored, a user in "
+                        + FIRST.where() + " expected to see new messages that " + federated.second().nickname + " sent in "
+                        + SECOND.where() + ", but saw none of those sent over " + RECOVERY_TIMEOUT.toSeconds() + " seconds."));
+    }
+
+    /**
+     * A message sent in either room while the link between the servers is down is seen in the other room once the
+     * link is restored.
+     */
+    @Test
+    void messagesSentWhileLinkWasDownArriveOnceItIsRestored() throws Exception {
+        // Arrange
+        final Federated federated = federate();
+
+        // Act
+        final List<String> sentDuringBreak = breakLinkAndSendOnEachSide(federated);
+        final Crossing crossing = awaitCrossing(federated.first(), federated.second(), RECOVERY_TIMEOUT);
+        final boolean firstMessageArrived = federated.second().awaitBody(sentDuringBreak.get(0), ABSENCE_WINDOW).isPresent();
+        final boolean secondMessageArrived = federated.first().awaitBody(sentDuringBreak.get(1), ABSENCE_WINDOW).isPresent();
+
+        // Assert
+        final String newMessages = crossing.both() ? "New messages crossed in both directions after the link was restored."
+                : "New messages did not cross in both directions either after the link was restored (" + describe(crossing) + ").";
+        Assertions.assertAll(
+                () -> Assertions.assertTrue(firstMessageArrived, "A user in " + SECOND.where() + " expected to see the message that "
+                        + federated.first().nickname + " sent in " + FIRST.where() + " while the link between the servers was down, "
+                        + "once the link was restored, but did not see it within " + RECOVERY_TIMEOUT.plus(ABSENCE_WINDOW).toSeconds()
+                        + " seconds. " + newMessages),
+                () -> Assertions.assertTrue(secondMessageArrived, "A user in " + FIRST.where() + " expected to see the message that "
+                        + federated.second().nickname + " sent in " + SECOND.where() + " while the link between the servers was down, "
+                        + "once the link was restored, but did not see it within " + RECOVERY_TIMEOUT.plus(ABSENCE_WINDOW).toSeconds()
+                        + " seconds. " + newMessages));
+    }
+
+    /**
+     * Takes the link between the servers down, sends a message in each room during the break, and brings the link
+     * back up.
+     *
+     * @return the body of the message sent in the first server's room, then that of the message sent in the second's
+     */
+    private List<String> breakLinkAndSendOnEachSide(Federated federated) throws Exception {
+        logger.info("Taking the link between the servers down.");
+        cutRelay();
+        relayCut = true;
+        Thread.sleep(BREAK_SETTLE.toMillis());
+
+        final String fromFirst = prefix + "sent-during-break-on-" + FIRST.domain();
+        final String fromSecond = prefix + "sent-during-break-on-" + SECOND.domain();
+        federated.first().room.sendMessage(fromFirst);
+        federated.second().room.sendMessage(fromSecond);
+        Assertions.assertTrue(federated.first().awaitBody(fromFirst, DELIVERY_TIMEOUT).isPresent(),
+                "The sender did not see its own message in " + FIRST.where() + " during the break, so the test could not show anything.");
+        Assertions.assertTrue(federated.second().awaitBody(fromSecond, DELIVERY_TIMEOUT).isPresent(),
+                "The sender did not see its own message in " + SECOND.where() + " during the break, so the test could not show anything.");
+        Thread.sleep(BREAK_DURATION.toMillis());
+
+        logger.info("Observed: during the break, {} saw the occupants {} and {} saw {}; error messages received: {} and {}.",
+                federated.first().nickname, federated.first().describeOccupants(),
+                federated.second().nickname, federated.second().describeOccupants(),
+                federated.first().errors.size(), federated.second().errors.size());
+        logger.info("Restoring the link between the servers.");
+        restoreRelay();
+        relayCut = false;
+        return List.of(fromFirst, fromSecond);
+    }
+
+    // --- A server is restarted (OF-2908) -------------------------------------------------------------------------
+
+    /**
+     * The first server, whose room muc2 joins muc4 on the second server, is stopped and started again, while a user of
+     * the second server stays in muc4 and sends a message. The user of the first server reconnects and rejoins.
+     */
+    @Test
+    void roomRecoversAfterJoiningServerRestarts() throws Exception {
+        assertRecoversAfterRestart(FIRST, SECOND);
+    }
+
+    /**
+     * The second server, whose room muc4 is joined by muc2 on the first server, is stopped and started again, while a
+     * user of the first server stays in muc2 and sends a message. The user of the second server reconnects and
+     * rejoins.
+     */
+    @Test
+    void roomRecoversAfterJoinedServerRestarts() throws Exception {
+        assertRecoversAfterRestart(SECOND, FIRST);
+    }
+
+    private void assertRecoversAfterRestart(Side restartedSide, Side survivingSide) throws Exception {
+        // Arrange
+        final Federated federated = federate();
+        final Occupant survivor = federated.on(survivingSide);
+        final Occupant leaving = federated.on(restartedSide);
+
+        // Act: the server goes down, and the user who stays up sends a message.
+        stopServer(restartedSide.domain());
+        final boolean remoteOccupantLeft = survivor.awaitOccupant(leaving.nickname, false, SERVER_DOWN_OBSERVATION);
+        logger.info("Observed: after {} stopped, {} in {} {} {} leave within {} seconds; occupants seen: {}.",
+                restartedSide.description(), survivor.nickname, survivingSide.where(),
+                remoteOccupantLeft ? "saw" : "did not see", leaving.nickname, SERVER_DOWN_OBSERVATION.toSeconds(),
+                survivor.describeOccupants());
+
+        final String sentWhileDown = prefix + "sent-while-" + restartedSide.domain() + "-was-down";
+        survivor.room.sendMessage(sentWhileDown);
+        final boolean survivorSawOwnMessage = survivor.awaitBody(sentWhileDown, DELIVERY_TIMEOUT).isPresent();
+
+        // Act: the server comes back, and its user reconnects and rejoins, asking for history. The presences that the
+        // user who stayed up receives from now on show whether they see the other user come back, whether or not they
+        // saw them leave.
+        final int presencesBeforeRejoin = survivor.presences.size();
+        startServer(restartedSide.domain());
+        final Occupant rejoined = join(restartedSide.port(), restartedSide.domain(), restartedSide.user(), PASSWORD,
+                restartedSide.room(), leaving.nickname, enter -> enter.requestMaxStanzasHistory(REJOIN_HISTORY_STANZAS));
+        final Crossing crossing = awaitCrossing(restartedSide == FIRST ? rejoined : survivor, restartedSide == FIRST ? survivor : rejoined, RECOVERY_TIMEOUT);
+        final boolean missedMessageArrived = rejoined.awaitBody(sentWhileDown, ABSENCE_WINDOW).isPresent();
+        final boolean survivorSeesRejoined = await(() -> {
+            synchronized (survivor.presences) {
+                return survivor.presences.subList(presencesBeforeRejoin, survivor.presences.size()).stream()
+                        .anyMatch(presence -> presence.isAvailable()
+                                && leaving.nickname.equals(presence.getFrom().getResourceOrEmpty().toString()));
+            }
+        }, ABSENCE_WINDOW) && survivor.seesOccupant(leaving.nickname);
+        logger.info("Observed: after {} restarted, {} saw the occupants {} and {} saw {}.", restartedSide.description(),
+                rejoined.nickname, rejoined.describeOccupants(), survivor.nickname, survivor.describeOccupants());
+
+        // Assert
+        final boolean fromRestarted = restartedSide == FIRST ? crossing.firstToSecond() : crossing.secondToFirst();
+        final boolean toRestarted = restartedSide == FIRST ? crossing.secondToFirst() : crossing.firstToSecond();
+        final String context = "After " + restartedSide.description() + " was restarted and " + rejoined.nickname
+                + " reconnected and rejoined " + restartedSide.where() + ", ";
+        Assertions.assertAll(
+                () -> Assertions.assertTrue(fromRestarted, context + "a user in " + survivingSide.where()
+                        + " expected to see new messages that " + rejoined.nickname + " sent, but saw none of those sent over "
+                        + RECOVERY_TIMEOUT.toSeconds() + " seconds."),
+                () -> Assertions.assertTrue(toRestarted, context + rejoined.nickname + " expected to see new messages that "
+                        + survivor.nickname + " sent in " + survivingSide.where() + ", but saw none of those sent over "
+                        + RECOVERY_TIMEOUT.toSeconds() + " seconds."),
+                () -> Assertions.assertTrue(missedMessageArrived, context + rejoined.nickname + " expected to see the message that "
+                        + survivor.nickname + " sent in " + survivingSide.where() + " while " + restartedSide.description()
+                        + " was down (in the room's history or otherwise), but did not."),
+                () -> Assertions.assertTrue(survivorSawOwnMessage, survivor.nickname + " sent a message in " + survivingSide.where()
+                        + " while " + restartedSide.description() + " was down, and expected the room to show it, but it did not."),
+                () -> Assertions.assertTrue(survivorSeesRejoined, context + survivor.nickname + " in " + survivingSide.where()
+                        + " expected to see " + rejoined.nickname + " come back (a new presence of theirs in the room), but did not"
+                        + (remoteOccupantLeft ? "." : "; nor had they seen them leave when " + restartedSide.description() + " stopped.")
+                        + " The occupants they saw: " + survivor.describeOccupants() + "."));
+    }
+
+    // --- Federation is switched off and on again (OF-2909) -------------------------------------------------------
+
+    /**
+     * Federation of muc2 on the first server is switched off and on again on the room's Federation page in the admin
+     * console, while a user is in each room. The users stay in their rooms, and messages cross again.
+     */
+    @Test
+    void roomsReconnectAfterRoomFederationIsSwitchedOffAndOnOnFirstServer() throws Exception {
+        assertReconnectAfterSwitchingOffAndOn(FIRST, false);
+    }
+
+    /**
+     * As {@link #roomsReconnectAfterRoomFederationIsSwitchedOffAndOnOnFirstServer()}, for muc4 on the second server.
+     */
+    @Test
+    void roomsReconnectAfterRoomFederationIsSwitchedOffAndOnOnSecondServer() throws Exception {
+        assertReconnectAfterSwitchingOffAndOn(SECOND, false);
+    }
+
+    /**
+     * FMUC is switched off and on again for the whole of the first server, with the system property
+     * {@value #FMUC_ENABLED_PROPERTY}, while a user is in each room. The users stay in their rooms, and messages cross
+     * again.
+     */
+    @Test
+    void roomsReconnectAfterFmucIsSwitchedOffAndOnOnFirstServer() throws Exception {
+        assertReconnectAfterSwitchingOffAndOn(FIRST, true);
+    }
+
+    /**
+     * As {@link #roomsReconnectAfterFmucIsSwitchedOffAndOnOnFirstServer()}, on the second server.
+     */
+    @Test
+    void roomsReconnectAfterFmucIsSwitchedOffAndOnOnSecondServer() throws Exception {
+        assertReconnectAfterSwitchingOffAndOn(SECOND, true);
+    }
+
+    private void assertReconnectAfterSwitchingOffAndOn(Side switchedSide, boolean wholeServer) throws Exception {
+        // Arrange
+        final Federated federated = federate();
+        final Side otherSide = switchedSide == FIRST ? SECOND : FIRST;
+        final Occupant local = federated.on(switchedSide);
+        final Occupant remote = federated.on(otherSide);
+        final String what = wholeServer
+                ? "FMUC was switched off and on again for " + switchedSide.description() + " (system property " + FMUC_ENABLED_PROPERTY + ")"
+                : "federation of " + switchedSide.where() + " was switched off and on again on the room's Federation page";
+
+        // Act: switch off, and watch what the users see.
+        if (wholeServer) {
+            propertySwitchedOff.add(switchedSide);
+            switchedSide.console().setSystemProperty(FMUC_ENABLED_PROPERTY, "false");
+        } else {
+            switchedSide.console().setRoomFederation(switchedSide.room(), false, switchedSide.outboundPeer());
+        }
+        final boolean localSawRemoteLeave = local.awaitOccupant(remote.nickname, false, SWITCHED_OFF_OBSERVATION);
+        final boolean remoteSawLocalLeave = remote.awaitOccupant(local.nickname, false, Duration.ZERO);
+        logger.info("Observed: while switched off ({}): {} in {} {} still joined, {} {} leave, occupants {}; {} in {} {} still joined, {} {} leave, occupants {}.",
+                what, local.nickname, switchedSide.where(), local.room.isJoined() ? "was" : "was not",
+                localSawRemoteLeave ? "saw" : "did not see", remote.nickname, local.describeOccupants(),
+                remote.nickname, otherSide.where(), remote.room.isJoined() ? "was" : "was not",
+                remoteSawLocalLeave ? "saw" : "did not see", local.nickname, remote.describeOccupants());
+
+        // Act: switch on again.
+        if (wholeServer) {
+            switchedSide.console().setSystemProperty(FMUC_ENABLED_PROPERTY, "true");
+            propertySwitchedOff.remove(switchedSide);
+        } else {
+            switchedSide.console().setRoomFederation(switchedSide.room(), true, switchedSide.outboundPeer());
+        }
+        final Crossing crossing = awaitCrossing(federated.first(), federated.second(), RECOVERY_TIMEOUT);
+        final boolean localSeesRemote = local.awaitOccupant(remote.nickname, true, ABSENCE_WINDOW);
+        final boolean remoteSeesLocal = remote.awaitOccupant(local.nickname, true, Duration.ZERO);
+        logger.info("Observed: after switching on again ({}): {} saw the occupants {} and {} saw {}.", what,
+                local.nickname, local.describeOccupants(), remote.nickname, remote.describeOccupants());
+
+        // Assert
+        final String context = "After " + what + ", with " + federated.first().nickname + " in " + FIRST.where()
+                + " and " + federated.second().nickname + " in " + SECOND.where() + " throughout, ";
+        Assertions.assertAll(
+                () -> Assertions.assertTrue(crossing.firstToSecond(), context + federated.second().nickname
+                        + " expected to see new messages that " + federated.first().nickname + " sent, but saw none of those sent over "
+                        + RECOVERY_TIMEOUT.toSeconds() + " seconds."),
+                () -> Assertions.assertTrue(crossing.secondToFirst(), context + federated.first().nickname
+                        + " expected to see new messages that " + federated.second().nickname + " sent, but saw none of those sent over "
+                        + RECOVERY_TIMEOUT.toSeconds() + " seconds."),
+                () -> Assertions.assertTrue(localSeesRemote, context + local.nickname + " expected to see " + remote.nickname
+                        + " among the occupants again, but did not. The occupants they saw: " + local.describeOccupants() + "."),
+                () -> Assertions.assertTrue(remoteSeesLocal, context + remote.nickname + " expected to see " + local.nickname
+                        + " among the occupants again, but did not. The occupants they saw: " + remote.describeOccupants() + "."));
+    }
+
+    // --- A client drops its connection without leaving ------------------------------------------------------------
+
+    /**
+     * A user of the first server whose client drops its connection without leaving muc2 (no unavailable presence) is
+     * seen leaving by a user in muc4 on the second server.
+     */
+    @Test
+    void droppedClientOnFirstServerIsSeenLeavingOnSecondServer() throws Exception {
+        assertDroppedClientSeenLeaving(FIRST, SECOND);
+    }
+
+    /**
+     * As {@link #droppedClientOnFirstServerIsSeenLeavingOnSecondServer()}, from the second server to the first.
+     */
+    @Test
+    void droppedClientOnSecondServerIsSeenLeavingOnFirstServer() throws Exception {
+        assertDroppedClientSeenLeaving(SECOND, FIRST);
+    }
+
+    private void assertDroppedClientSeenLeaving(Side dropSide, Side observerSide) throws Exception {
+        // Arrange: the user who drops joins without Stream Management, so that the server ends their session when the
+        // connection closes, rather than keeping it for the client to resume. A second user in the same room, on the
+        // same server, shows that the server noticed.
+        final Federated federated = federate();
+        final Occupant remoteObserver = federated.on(observerSide);
+        final Occupant dropper = join(dropSide.port(), dropSide.domain(), dropSide.otherUser(), PASSWORD, dropSide.room(),
+                dropSide.otherUser() + "-dropping-" + shortId(), MucEnterConfiguration.Builder::requestNoHistory, false);
+        final Occupant localObserver = federated.on(dropSide);
+        Assertions.assertTrue(remoteObserver.awaitOccupant(dropper.nickname, true, DELIVERY_TIMEOUT),
+                "A user in " + observerSide.where() + " did not see " + dropper.nickname + " join " + dropSide.where()
+                + ", so the test could not show whether they see them leave.");
+        Assertions.assertTrue(localObserver.awaitOccupant(dropper.nickname, true, DELIVERY_TIMEOUT),
+                "A user in " + dropSide.where() + " did not see " + dropper.nickname + " in the room, so the test could not show anything.");
+
+        // Act: the socket is closed without a presence of type unavailable or the closing of the stream.
+        ((XMPPTCPConnection) dropper.connection).instantShutdown();
+
+        // Assert
+        Assertions.assertTrue(localObserver.awaitOccupant(dropper.nickname, false, DELIVERY_TIMEOUT),
+                "A user in " + dropSide.where() + " did not see " + dropper.nickname + " leave within " + DELIVERY_TIMEOUT.toSeconds()
+                + " seconds of their client dropping its connection, so the test could not show what the other server sees.");
+        Assertions.assertTrue(remoteObserver.awaitOccupant(dropper.nickname, false, DELIVERY_TIMEOUT),
+                "The client of " + dropper.nickname + " in " + dropSide.where() + " dropped its connection without leaving the room, "
+                + "and users on " + dropSide.description() + " saw them leave; a user in " + observerSide.where()
+                + " expected to see them leave too, but still saw them in the room " + DELIVERY_TIMEOUT.toSeconds()
+                + " seconds later. The occupants they saw: " + remoteObserver.describeOccupants() + ".");
+    }
+
+    // --- Helpers ------------------------------------------------------------------------------------------------
+
+    /**
+     * Puts one user in each federated room, with nicknames of this run's own, and waits until messages cross in both
+     * directions.
+     */
+    private Federated federate() throws Exception {
+        final String id = shortId();
+        final Occupant first = join(FIRST.port(), FIRST.domain(), FIRST.user(), PASSWORD, FIRST.room(), FIRST.user() + "-" + id,
+                MucEnterConfiguration.Builder::requestNoHistory);
+        final Occupant second = join(SECOND.port(), SECOND.domain(), SECOND.user(), PASSWORD, SECOND.room(), SECOND.user() + "-" + id,
+                MucEnterConfiguration.Builder::requestNoHistory);
+        awaitFederation(first, second);
+        awaitFederation(second, first);
+        return new Federated(first, second);
+    }
+
+    /**
+     * Sends a probe message from each user every {@link #PROBE_INTERVAL}, until a probe from each has been seen by the
+     * other, or the timeout passes.
+     *
+     * @param first  the user in the first server's room
+     * @param second the user in the second server's room
+     */
+    private Crossing awaitCrossing(Occupant first, Occupant second, Duration timeout) throws Exception {
+        final List<String> fromFirst = new ArrayList<>();
+        final List<String> fromSecond = new ArrayList<>();
+        final Instant deadline = Instant.now().plus(timeout);
+        boolean firstToSecond = false;
+        boolean secondToFirst = false;
+        int probes = 0;
+        while (true) {
+            probes++;
+            if (!firstToSecond) {
+                fromFirst.add(prefix + "recovery-probe-" + probes + "-from-" + FIRST.domain());
+                send(first, fromFirst.get(fromFirst.size() - 1));
+            }
+            if (!secondToFirst) {
+                fromSecond.add(prefix + "recovery-probe-" + probes + "-from-" + SECOND.domain());
+                send(second, fromSecond.get(fromSecond.size() - 1));
+            }
+            Thread.sleep(PROBE_INTERVAL.toMillis());
+            firstToSecond = firstToSecond || fromFirst.stream().anyMatch(body -> hasBody(second, body));
+            secondToFirst = secondToFirst || fromSecond.stream().anyMatch(body -> hasBody(first, body));
+            if ((firstToSecond && secondToFirst) || !Instant.now().isBefore(deadline)) {
+                break;
+            }
+        }
+        final Crossing crossing = new Crossing(firstToSecond, secondToFirst);
+        logger.info("Observed: after {} probe round(s), {}.", probes, describe(crossing));
+        return crossing;
+    }
+
+    private static void send(Occupant sender, String body) {
+        try {
+            sender.room.sendMessage(body);
+        } catch (Exception e) {
+            // A user whose connection is gone cannot send; the probe is simply not seen.
+            logger.warn("{} could not send {}: {}", sender.nickname, body, e.toString());
+        }
+    }
+
+    private static boolean hasBody(Occupant occupant, String body) {
+        synchronized (occupant.received) {
+            return occupant.received.stream().anyMatch(message -> body.equals(message.getBody()));
+        }
+    }
+
+    private static String describe(Crossing crossing) {
+        return "messages from " + FIRST.where() + " to " + SECOND.where() + (crossing.firstToSecond() ? " crossed" : " did not cross")
+                + ", from " + SECOND.where() + " to " + FIRST.where() + (crossing.secondToFirst() ? " crossed" : " did not cross");
+    }
+
+    private String shortId() {
+        return prefix.substring("fmuc-".length(), "fmuc-".length() + 8);
+    }
+
+    /**
+     * Undoes what the test changed, whether it passed or not, so that the tests that follow find the environment as
+     * this test found it. The users leave first. Federation of both rooms is then switched off and on again, which
+     * clears what each server remembers of it (such as a federation that the other server no longer knows of after a
+     * restart, or occupants that never left).
+     */
+    @AfterEach
+    void restore() throws Exception {
+        if (!isFmuc()) {
+            return;
+        }
+        final List<Exception> problems = new ArrayList<>();
+        attempt(problems, () -> {
+            if (relayCut) {
+                restoreRelay();
+                relayCut = false;
+            }
+        });
+        for (final Side side : List.of(FIRST, SECOND)) {
+            attempt(problems, () -> startServer(side.domain()));
+        }
+        attempt(problems, this::leaveAndDisconnect);
+        for (final Side side : List.copyOf(propertySwitchedOff)) {
+            attempt(problems, () -> {
+                side.console().setSystemProperty(FMUC_ENABLED_PROPERTY, "true");
+                propertySwitchedOff.remove(side);
+            });
+        }
+        // The joining room first, so that it does not process the joined room's notice that the federation ended.
+        for (final Side side : List.of(FIRST, SECOND)) {
+            attempt(problems, () -> side.console().setRoomFederation(side.room(), false, side.outboundPeer()));
+        }
+        for (final Side side : List.of(SECOND, FIRST)) {
+            attempt(problems, () -> side.console().setRoomFederation(side.room(), true, side.outboundPeer()));
+        }
+        if (!problems.isEmpty()) {
+            final IllegalStateException failure = new IllegalStateException("Could not restore the environment after the test.");
+            problems.forEach(failure::addSuppressed);
+            throw failure;
+        }
+    }
+
+    private interface Step {
+        void run() throws Exception;
+    }
+
+    private static void attempt(List<Exception> problems, Step step) {
+        try {
+            step.run();
+        } catch (Exception e) {
+            logger.error("A step of restoring the environment failed.", e);
+            problems.add(e);
+        }
+    }
+}

@@ -91,11 +91,15 @@ public abstract class BaseFmucIT extends BaseFederationIT {
         prefix = "fmuc-" + UUID.randomUUID() + "-";
     }
 
+    /**
+     * Every user leaves the rooms that they joined, and disconnects. Does nothing more when called again, so that a
+     * subclass can call it before it restores what a test changed.
+     */
     @AfterEach
     void leaveAndDisconnect() throws InterruptedException {
         boolean left = false;
         for (final Occupant occupant : occupants) {
-            if (occupant.room.isJoined()) {
+            if (occupant.connection.isConnected() && occupant.room.isJoined()) {
                 try {
                     occupant.room.leave();
                     left = true;
@@ -133,11 +137,23 @@ public abstract class BaseFmucIT extends BaseFederationIT {
      */
     protected Occupant join(int port, String domain, String user, String password, String room, String nickname,
                             Consumer<MucEnterConfiguration.Builder> enter) throws Exception {
-        final AbstractXMPPConnection connection = connect(port, domain, user, password);
+        return join(port, domain, user, password, room, nickname, enter, true);
+    }
+
+    /**
+     * As {@link #join(int, String, String, String, String, String, Consumer)}, with or without Stream Management
+     * (XEP-0198) on the client's connection. Smack uses it with resumption when the server offers it, and Openfire then
+     * keeps the session of a client whose connection breaks, for the client to resume, so the user stays in the room.
+     *
+     * @param streamManagement whether the client uses Stream Management
+     */
+    protected Occupant join(int port, String domain, String user, String password, String room, String nickname,
+                            Consumer<MucEnterConfiguration.Builder> enter, boolean streamManagement) throws Exception {
+        final AbstractXMPPConnection connection = connect(port, domain, user, password, streamManagement);
 
         final EntityBareJid roomJid = JidCreate.entityBareFrom(room);
         final MultiUserChat muc = MultiUserChatManager.getInstanceFor(connection).getMultiUserChat(roomJid);
-        final Occupant occupant = new Occupant(muc, nickname);
+        final Occupant occupant = new Occupant(connection, muc, nickname);
         occupants.add(occupant);
 
         // Every presence from the room, as the client receives it, in order (including those of occupants that leave).
@@ -145,6 +161,12 @@ public abstract class BaseFmucIT extends BaseFederationIT {
             occupant.presences.add((Presence) stanza);
             logger.info("{} in {} received presence: {}", nickname, room, stanza.toXML());
         }, new AndFilter(StanzaTypeFilter.PRESENCE, FromMatchesFilter.create(roomJid)));
+        // Error messages from the room or its occupants, which the room's message listener does not see.
+        connection.addStanzaListener(stanza -> {
+            occupant.errors.add((Message) stanza);
+            logger.info("{} in {} received an error message: {}", nickname, room, stanza.toXML());
+        }, new AndFilter(StanzaTypeFilter.MESSAGE, FromMatchesFilter.create(roomJid),
+                stanza -> ((Message) stanza).getType() == Message.Type.error));
         muc.addMessageListener(message -> {
             occupant.received.add(message);
             logger.info("{} in {} received message: {}", nickname, room, message.toXML());
@@ -162,6 +184,10 @@ public abstract class BaseFmucIT extends BaseFederationIT {
      * Connects a user to a server and logs in, without joining a room. The connection is closed after the test.
      */
     protected AbstractXMPPConnection connect(int port, String domain, String user, String password) throws Exception {
+        return connect(port, domain, user, password, true);
+    }
+
+    private AbstractXMPPConnection connect(int port, String domain, String user, String password, boolean streamManagement) throws Exception {
         final XMPPTCPConnectionConfiguration config = XMPPTCPConnectionConfiguration.builder()
                 .setHost("localhost")
                 .setPort(port)
@@ -170,7 +196,8 @@ public abstract class BaseFmucIT extends BaseFederationIT {
                 .setSecurityMode(XMPPTCPConnectionConfiguration.SecurityMode.disabled)
                 .setConnectTimeout(5000)
                 .build();
-        final AbstractXMPPConnection connection = new XMPPTCPConnection(config);
+        final XMPPTCPConnection connection = new XMPPTCPConnection(config);
+        connection.setUseStreamManagement(streamManagement);
         connections.add(connection);
         // A join in a federated room can wait for the other server.
         connection.setReplyTimeout(30_000);
@@ -220,13 +247,16 @@ public abstract class BaseFmucIT extends BaseFederationIT {
      * A user in a room, and what the user has received from the room since just before joining.
      */
     protected static final class Occupant {
+        final AbstractXMPPConnection connection;
         final MultiUserChat room;
         final String nickname;
         final List<Message> received = Collections.synchronizedList(new ArrayList<>());
         final List<Presence> presences = Collections.synchronizedList(new ArrayList<>());
         final List<String> subjects = Collections.synchronizedList(new ArrayList<>());
+        final List<Message> errors = Collections.synchronizedList(new ArrayList<>());
 
-        Occupant(MultiUserChat room, String nickname) {
+        Occupant(AbstractXMPPConnection connection, MultiUserChat room, String nickname) {
+            this.connection = connection;
             this.room = room;
             this.nickname = nickname;
         }

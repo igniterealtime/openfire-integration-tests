@@ -309,6 +309,10 @@
                                     <groups>fmuc</groups>
                                     <systemPropertyVariables>
                                         <openfire.it.s2s-authentication>dialback</openfire.it.s2s-authentication>
+                                        <!-- The servers reach each other through the relay, so that FmucResilienceIT can
+                                             take the link between them down; without Stream Management, as Openfire is
+                                             by default. -->
+                                        <openfire.it.s2s-relay>true</openfire.it.s2s-relay>
                                         <openfire.it.fmuc>true</openfire.it.fmuc>
                                         <openfire.it.fmuc.plugin-directory>${openfire.it.fmuc.plugin-directory}</openfire.it.fmuc.plugin-directory>
                                         <openfire.it.log-directory>${project.build.directory}/failsafe-reports/fmuc</openfire.it.log-directory>

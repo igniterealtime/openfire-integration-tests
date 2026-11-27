@@ -40,10 +40,16 @@ import java.util.stream.Stream;
  * dialback disabled, so that the servers authenticate with the certificates of the federation environment.
  *
  * When the system property {@value #STREAM_MANAGEMENT_PROPERTY} is {@code true}, both servers use Stream Management
- * (XEP-0198) with resumption on their server-to-server connections, and each reaches the other through a relay: a
- * Toxiproxy container on the network of the federated environment. A test can make the relay drop what it relays
- * ({@link #dropRelayed(String, RelayDirection)}) and break the connections through it
- * ({@link #breakRelayedConnections()}).
+ * (XEP-0198) with resumption on their server-to-server connections.
+ *
+ * When Stream Management is enabled, or the system property {@value #RELAY_PROPERTY} is {@code true}, each server
+ * reaches the other through a relay: a Toxiproxy container on the network of the federated environment. A test can make
+ * the relay drop what it relays ({@link #dropRelayed(String, RelayDirection)}), break the connections through it
+ * ({@link #breakRelayedConnections()}), or take the link between the servers down and up again ({@link #cutRelay()},
+ * {@link #restoreRelay()}).
+ *
+ * A test can also stop one server and start it again ({@link #stopServer(String)}, {@link #startServer(String)}): its
+ * container is stopped and started, so that it keeps its database and its files.
  *
  * When the system property {@value #FMUC_PROPERTY} is {@code true}, both servers have FMUC (XEP-0289, federated MUC)
  * enabled, and room {@code muc2} on the first server is federated with room {@code muc4} on the second. Rooms
@@ -71,10 +77,18 @@ public class FederatedTestEnvironment {
      */
     public static final String STREAM_MANAGEMENT_PROPERTY = "openfire.it.stream-management";
 
-    // The SQL overlay that enables Stream Management on both servers, and its target. A line that points each server at
-    // the relay is added to it for each server.
+    // The SQL overlay that enables Stream Management on both servers, and its target.
     private static final String STREAM_MANAGEMENT_OVERLAY = "stream-management.sql";
     private static final String STREAM_MANAGEMENT_OVERLAY_TARGET = "zz-stream-management.sql";
+
+    /**
+     * The system property that, when {@code true}, routes the server-to-server connections through the relay container
+     * without enabling Stream Management. Stream Management always uses the relay.
+     */
+    public static final String RELAY_PROPERTY = "openfire.it.s2s-relay";
+
+    // The SQL, written for each server, that points the server at the relay for its connections to the other server.
+    private static final String RELAY_OVERLAY_TARGET = "zz-s2s-relay.sql";
 
     /**
      * The system property that, when {@code true}, enables FMUC (XEP-0289) on both servers and federates room
@@ -102,11 +116,14 @@ public class FederatedTestEnvironment {
     // Time for both servers to find and load the installed plugins. Openfire looks for new plugins every 20 seconds.
     private static final Duration PLUGIN_LOAD_WAIT = Duration.ofMinutes(2);
 
+    // The start of the domain of each server's conference service.
+    private static final String CONFERENCE_SUBDOMAIN = "conference.";
+
     // The rooms that the FMUC overlay federates, and the unfederated rooms, on the conference service of each server.
-    public static final String FEDERATED_ROOM_1 = "muc2@conference." + FederatedTestEnvironment.XMPP1_DOMAIN;
-    public static final String FEDERATED_ROOM_2 = "muc4@conference." + FederatedTestEnvironment.XMPP2_DOMAIN;
-    public static final String UNFEDERATED_ROOM_1 = "muc1@conference." + FederatedTestEnvironment.XMPP1_DOMAIN;
-    public static final String UNFEDERATED_ROOM_2 = "muc3@conference." + FederatedTestEnvironment.XMPP2_DOMAIN;
+    public static final String FEDERATED_ROOM_1 = "muc2@" + CONFERENCE_SUBDOMAIN + FederatedTestEnvironment.XMPP1_DOMAIN;
+    public static final String FEDERATED_ROOM_2 = "muc4@" + CONFERENCE_SUBDOMAIN + FederatedTestEnvironment.XMPP2_DOMAIN;
+    public static final String UNFEDERATED_ROOM_1 = "muc1@" + CONFERENCE_SUBDOMAIN + FederatedTestEnvironment.XMPP1_DOMAIN;
+    public static final String UNFEDERATED_ROOM_2 = "muc3@" + CONFERENCE_SUBDOMAIN + FederatedTestEnvironment.XMPP2_DOMAIN;
 
     // The containers of the federated environment, as Docker Compose names them, and the services they run.
     private static final String COMPOSE_PROJECT = "openfire";
@@ -150,9 +167,19 @@ public class FederatedTestEnvironment {
     // Time to wait for services to start up completely
     private static final Duration STARTUP_WAIT = Duration.of(3, ChronoUnit.MINUTES);
 
+    // Time for a server that was started again to accept client connections.
+    private static final Duration RESTART_WAIT = Duration.ofMinutes(3);
+
     // Port configuration for each XMPP server
     public static final int XMPP1_PORT = 5221;  // First server client port
     public static final int XMPP2_PORT = 5222;  // Second server client port
+
+    // The admin console (HTTP) of each server, on the host. The administrator is admin / admin.
+    public static final int XMPP1_ADMIN_CONSOLE_PORT = 9091;
+    public static final int XMPP2_ADMIN_CONSOLE_PORT = 9092;
+
+    // The client port inside a server's container, which the image's health check connects to.
+    private static final int CONTAINER_CLIENT_PORT = 5222;
 
     // Domain names for the federated servers
     public static final String XMPP1_DOMAIN = "xmpp1.localhost.example";
@@ -185,7 +212,7 @@ public class FederatedTestEnvironment {
         if (!initialized) {
             setupSqlOverlay();
             startFederatedEnvironment();
-            if (isStreamManagement()) {
+            if (isRelay()) {
                 startRelay();
             }
             waitForFederatedEnvironment();
@@ -254,6 +281,16 @@ public class FederatedTestEnvironment {
     }
 
     /**
+     * Whether the servers reach each other through the relay: with Stream Management, or when {@value #RELAY_PROPERTY}
+     * is {@code true}.
+     *
+     * @return {@code true} if the server-to-server connections go through the relay
+     */
+    static boolean isRelay() {
+        return isStreamManagement() || Boolean.parseBoolean(System.getProperty(RELAY_PROPERTY, "false"));
+    }
+
+    /**
      * Whether {@value #FMUC_PROPERTY} enables FMUC and federates the rooms.
      *
      * @return {@code true} if the property is {@code true}
@@ -284,12 +321,16 @@ public class FederatedTestEnvironment {
             );
             final Path streamManagementTarget = Path.of("openfire-docker-compose/federation/sql/" + i + "/" + STREAM_MANAGEMENT_OVERLAY_TARGET);
             if (isStreamManagement()) {
-                final String otherDomain = i == 1 ? XMPP2_DOMAIN : XMPP1_DOMAIN;
-                Files.writeString(streamManagementTarget,
-                        Files.readString(Path.of("src/test/resources/docker/federation/" + STREAM_MANAGEMENT_OVERLAY))
-                        + relayOverride(otherDomain));
+                Files.copy(Path.of("src/test/resources/docker/federation/" + STREAM_MANAGEMENT_OVERLAY), streamManagementTarget, StandardCopyOption.REPLACE_EXISTING);
             } else {
                 Files.deleteIfExists(streamManagementTarget);
+            }
+            final Path relayTarget = Path.of("openfire-docker-compose/federation/sql/" + i + "/" + RELAY_OVERLAY_TARGET);
+            if (isRelay()) {
+                final String otherDomain = i == 1 ? XMPP2_DOMAIN : XMPP1_DOMAIN;
+                Files.writeString(relayTarget, relayOverride(otherDomain));
+            } else {
+                Files.deleteIfExists(relayTarget);
             }
             final Path fmucTarget = Path.of("openfire-docker-compose/federation/sql/" + i + "/" + FMUC_OVERLAY_TARGET);
             if (isFmuc()) {
@@ -301,13 +342,16 @@ public class FederatedTestEnvironment {
     }
 
     /**
-     * The SQL that points a server at the relay for its connections to another domain, by a DNS override.
+     * The SQL that points a server at the relay for its connections to another domain, and to that domain's conference
+     * service, by a DNS override. A DNS override applies to the domain that it names only, and the conference services
+     * of the two servers (such as their federated rooms) connect to each other as domains of their own.
      *
      * @param domain the domain that the server connects to
      * @return an SQL statement that sets the DNS override
      */
     private static String relayOverride(final String domain) {
-        final String override = "{" + domain + "," + RELAY_HOST + ":" + RELAY_PORTS.get(domain) + "}";
+        final String target = RELAY_HOST + ":" + RELAY_PORTS.get(domain);
+        final String override = "{" + domain + "," + target + "},{" + CONFERENCE_SUBDOMAIN + domain + "," + target + "}";
         return "\n-- Added by FederatedTestEnvironment: this server reaches " + domain + " through the relay.\n"
                 + "INSERT INTO ofProperty (name, propValue)\n"
                 + "VALUES ('dnsutil.dnsOverride', '" + override + "')\n"
@@ -361,8 +405,8 @@ public class FederatedTestEnvironment {
     }
 
     /**
-     * Starts the relay container, through which each server reaches the other when Stream Management is enabled, on the
-     * network of the federated environment, and creates its proxies. A container left behind by an interrupted run is
+     * Starts the relay container, through which each server reaches the other ({@link #isRelay()}), on the network of
+     * the federated environment, and creates its proxies. A container left behind by an interrupted run is
      * removed first.
      *
      * @throws IOException if the docker command cannot be run, or the relay cannot be configured
@@ -428,10 +472,99 @@ public class FederatedTestEnvironment {
         }
     }
 
+    /**
+     * Takes the link between the servers down: the relay closes every connection through it, in an orderly way (TCP
+     * FIN) towards both servers, and refuses new ones, until {@link #restoreRelay()}. What was in flight is lost.
+     *
+     * Both servers therefore see their server-to-server connections close at once, and a server that tries to connect
+     * to the other during the break is refused at once: the link is down, and both servers can tell.
+     *
+     * @throws IOException if the relay cannot be configured
+     */
+    public static void cutRelay() throws IOException {
+        for (final Proxy proxy : relay.getProxies()) {
+            proxy.disable();
+        }
+    }
+
+    /**
+     * Brings the link between the servers back up after {@link #cutRelay()}: the relay accepts and relays new
+     * connections again, with nothing dropped.
+     *
+     * @throws IOException if the relay cannot be configured
+     */
+    public static void restoreRelay() throws IOException {
+        for (final Proxy proxy : relay.getProxies()) {
+            for (final var toxic : proxy.toxics().getAll()) {
+                toxic.remove();
+            }
+            proxy.enable();
+        }
+    }
+
     private static void removeRelay() throws IOException, InterruptedException {
-        if (isStreamManagement()) {
+        if (isRelay()) {
             docker(false, "rm", "-f", RELAY_CONTAINER);
         }
+    }
+
+    /**
+     * Stops a server: its container is stopped (Openfire is shut down as on a host shutdown, with a SIGTERM), and
+     * keeps its files; the server's database keeps running.
+     *
+     * @param domain the domain of the server
+     * @throws IOException if the docker command cannot be run
+     * @throws InterruptedException if the thread is interrupted while waiting for the command
+     */
+    public static void stopServer(final String domain) throws IOException, InterruptedException {
+        logger.info("Stopping the server of {}...", domain);
+        docker(true, "stop", container(SERVICES.get(domain)));
+    }
+
+    /**
+     * Starts a server that {@link #stopServer(String)} stopped, and waits until it accepts client connections, which
+     * is what the image's health check tests. The health check itself runs only once a minute, so it is run here
+     * directly, every second. Does nothing but wait when the server is already running.
+     *
+     * @param domain the domain of the server
+     * @throws IOException if the docker command cannot be run
+     * @throws InterruptedException if the thread is interrupted while waiting
+     * @throws IllegalStateException if the server does not accept client connections in time
+     */
+    public static void startServer(final String domain) throws IOException, InterruptedException {
+        final String container = container(SERVICES.get(domain));
+        if (!isServerRunning(domain)) {
+            logger.info("Starting the server of {}...", domain);
+            docker(true, "start", container);
+        }
+        System.out.print("Waiting for " + container + " to accept client connections...");
+        final Instant deadline = Instant.now().plus(RESTART_WAIT);
+        while (true) {
+            final Process process = new ProcessBuilder("docker", "exec", container, "bash", "-c",
+                    "(echo > /dev/tcp/localhost/" + CONTAINER_CLIENT_PORT + ") 2>/dev/null").redirectErrorStream(true).start();
+            process.getInputStream().readAllBytes();
+            if (process.waitFor() == 0) {
+                System.out.println(" accepting.");
+                return;
+            }
+            if (Instant.now().isAfter(deadline)) {
+                throw new IllegalStateException("Timed out waiting for " + container + " to accept client connections");
+            }
+            Thread.sleep(1_000);
+            System.out.print(".");
+        }
+    }
+
+    /**
+     * Whether the container of a server is running.
+     *
+     * @param domain the domain of the server
+     * @return {@code true} if its container is running
+     * @throws IOException if the docker command cannot be run
+     * @throws InterruptedException if the thread is interrupted while waiting for the command
+     */
+    public static boolean isServerRunning(final String domain) throws IOException, InterruptedException {
+        return "true".equals(docker(false, "inspect", "--format", "{{.State.Running}}", container(SERVICES.get(domain))));
     }
 
     private static String container(final String service) {
@@ -603,6 +736,7 @@ public class FederatedTestEnvironment {
         for (int i = 1; i <= 2; i++) {
             Files.deleteIfExists(Path.of("openfire-docker-compose/federation/sql/" + i + "/" + OVERLAY_TARGET));
             Files.deleteIfExists(Path.of("openfire-docker-compose/federation/sql/" + i + "/" + STREAM_MANAGEMENT_OVERLAY_TARGET));
+            Files.deleteIfExists(Path.of("openfire-docker-compose/federation/sql/" + i + "/" + RELAY_OVERLAY_TARGET));
             Files.deleteIfExists(Path.of("openfire-docker-compose/federation/sql/" + i + "/" + FMUC_OVERLAY_TARGET));
         }
     }
