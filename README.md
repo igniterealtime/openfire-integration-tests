@@ -89,17 +89,48 @@ directory: `target/failsafe-reports/dialback`, `target/failsafe-reports/sasl-ext
 `./mvnw verify -Pfmuc` runs the tests of FMUC ([XEP-0289](https://xmpp.org/extensions/xep-0289.html), federated group
 chat), and only those, in the Failsafe execution `fmuc`, on a fresh federated environment in which the servers
 authenticate to each other with dialback. `xmpp.muc.room.fmuc.enabled` is true on both servers, and room `muc2` on the
-first server is federated with room `muc4` on the second (`muc2` joins `muc4`, in master-master mode). Rooms `muc1` and
-`muc3` are not federated. The SQL overlay `src/test/resources/docker/federation/fmuc.sql` sets this up, with the values
-that the admin console's Federation page of a room stores.
+first server is federated with room `muc4` on the second (`muc2` joins `muc4`, in master-master mode). Each of the two
+lists the rooms that may join it (`fmucInboundNodes`, which the admin console does not show): `muc4` lists `muc2`, and
+`muc2` lists only a room of the tests' fake FMUC node (`permitted@fmuc-peer.xmpp2.localhost.example`, see below). Rooms
+`muc1` and `muc3` are not federated. The SQL overlay `src/test/resources/docker/federation/fmuc.sql` sets this up.
 
-The servers reach each other through the relay (see "Breaking connections between the servers"), so that
-`FmucResilienceIT` can take the link between them down, but without Stream Management on the server-to-server
-connections, which is how Openfire is configured by default: what FMUC does when the link breaks is then not hidden by
-the server-to-server layer resuming the stream. `FmucResilienceIT` also stops and starts a server, and changes the
-federation settings of a room and the system property `xmpp.muc.room.fmuc.enabled` through each server's admin console
-(`AdminConsole`), as these cannot be changed over XMPP. Each of its tests restores what it changed afterwards, whether it
-passed or not.
+Run one class, or one test, with `-Dit.test`, which needs the profile too:
+
+```bash
+./mvnw verify -Pfmuc -Dit.test=FmucMessagingIT
+./mvnw verify -Pfmuc -Dit.test=FmucAccessIT#unlistedRoomOfAnotherNodeIsRejected
+```
+
+A full FMUC run takes well over fifteen minutes: several tests wait out a network failure of two minutes, and each
+restart class stops and starts a server. Some of the tests fail by design: they reproduce defects of FMUC, an
+experimental feature of Openfire, and pass once those are fixed. The pull request that adds them and the Openfire
+tickets that they reproduce list which. They are therefore not part of the default `./mvnw verify`, which Openfire's CI
+runs.
+
+What the classes test:
+
+- `FmucMessagingIT`, `FmucOccupantsIT`: messages, occupants joining and leaving, presence, subject and history, as the
+  users of each room see those of the other.
+- `FmucHistoryIT`: searching each room's archive with Message Archive Management.
+- `FmucAccessIT`: whether a room that `muc2` does not list (`muc3`, and a room of the fake node) can join it.
+- `FmucForgedSenderIT`: what a room that `muc2` lists can make `muc2` do when it lies: messages under another
+  occupant's name, and moderator or owner standing claimed for one of its occupants.
+- `FmucResilienceIT`: a broken link, a silent network failure, federation switched off and on, a client that drops.
+- `FmucJoiningServerRestartIT`, `FmucJoinedServerRestartIT`, and the `ProcessCrash` and `HostFailure` variants of each:
+  one server goes down and comes back. Each class performs its scenario once, and each test reports one outcome of it.
+
+Before the first test of each class, FMUC is switched on for both servers and federation of `muc2` and `muc4` is
+switched off and on again, so that no class depends on the one before it. The servers reach each other through the
+relay (see "Breaking connections between the servers"), so that the tests can take the link between them down, but
+without Stream Management on the server-to-server connections, which is how Openfire is configured by default. Several
+classes stop, kill and start a server, and change the federation settings of a room and system properties through each
+server's admin console (`AdminConsole`), as these cannot be changed over XMPP; each restores what it changed afterwards,
+whether its tests passed or not.
+
+`./mvnw verify -Pfmuc,fmuc-stream-management` runs the same tests with Stream Management (XEP-0198) and resumption on
+the server-to-server connections (the overlay `stream-management.sql`), and writes to
+`target/failsafe-reports/fmuc-stream-management`. It shows what resumption changes for FMUC, and is not part of the
+FMUC run.
 
 The FMUC run also installs the [Monitoring plugin](https://github.com/igniterealtime/openfire-monitoring-plugin) on
 both servers, as it provides Message Archive Management ([XEP-0313](https://xmpp.org/extensions/xep-0313.html)) on MUC
@@ -109,18 +140,13 @@ repository to `target/fmuc-plugins`, and `FederatedTestEnvironment` copies it in
 the server's log reports that it has loaded it. Openfire looks for new plugins every 20 seconds, so this adds up to half
 a minute to the start of the run. The plugin is not installed in the default run.
 
-`FmucForgedSenderIT` tests what a room on another FMUC node can make a federated room show when it lies (a message
-under another occupant's name, a role or affiliation it claims for its own occupants, an author who is not in the
-room). That room is a fake FMUC node (`FakeFmucNode`): an external component
+`FmucForgedSenderIT` and `FmucAccessIT` use a fake FMUC node (`FakeFmucNode`): an external component
 ([XEP-0114](https://xmpp.org/extensions/xep-0114.html)) connected to the second server as
 `fmuc-peer.xmpp2.localhost.example`, which sends raw FMUC stanzas that reach `muc2` over the ordinary server-to-server
 connection. For it, the FMUC run makes the second server accept external components (an SQL overlay written for that
 server only, with the secret `fmuc-peer-secret`), points the first server's DNS override for that domain at the relay,
 and has the relay forward a port on the host to the second server's component port (5275), which the federated
 environment does not publish. The methods that break the link between the servers leave that forwarding alone.
-
-FMUC is an experimental feature of Openfire, and some of these tests reproduce defects that are not yet fixed, so they
-fail by design. They are therefore not part of the default `./mvnw verify`, which Openfire's CI runs.
 
 The run writes its test reports and Openfire logs to `target/failsafe-reports/fmuc`.
 
@@ -174,8 +200,10 @@ Server 2 (xmpp2.localhost.example):
   (`cutRelay`, `restoreRelay`), or hold back everything it relays without closing any connection, a silent network
   failure, and release it in order afterwards (`holdRelayed`, `releaseRelayed`, with Toxiproxy's latency toxic).
 - **Restarting a server.** `FederatedTestEnvironment.stopServer` and `startServer` stop and start one server's
-  container, which keeps its files and its database, and wait until it accepts client connections again.
-  `killServer` kills the container instead (`docker kill`), as a crash would, so that Openfire does not shut down.
+  container, which keeps its files and its database, and wait until it accepts client connections again and has
+  loaded the installed plugins again. `killServer` kills the container instead (`docker kill`), as a crash of the
+  process would: Openfire does not shut down, but the operating system still closes its connections. For a failure of
+  the whole host, which closes nothing, hold the relay (`holdRelayed`) before the kill and release it after the start.
 
 
 ### Keeping Up to Date
