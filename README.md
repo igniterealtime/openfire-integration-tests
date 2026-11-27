@@ -84,6 +84,20 @@ Each run writes its test reports, and the Openfire logs of both servers (`1-open
 directory: `target/failsafe-reports/dialback`, `target/failsafe-reports/sasl-external` and
 `target/failsafe-reports/stream-management`.
 
+### FMUC
+
+`./mvnw verify -Pfmuc` runs the tests of FMUC ([XEP-0289](https://xmpp.org/extensions/xep-0289.html), federated group
+chat), and only those, in the Failsafe execution `fmuc`, on a fresh federated environment in which the servers
+authenticate to each other with dialback. `xmpp.muc.room.fmuc.enabled` is true on both servers, and room `muc2` on the
+first server is federated with room `muc4` on the second (`muc2` joins `muc4`, in master-master mode). Rooms `muc1` and
+`muc3` are not federated. The SQL overlay `src/test/resources/docker/federation/fmuc.sql` sets this up, with the values
+that the admin console's Federation page of a room stores.
+
+FMUC is an experimental feature of Openfire, and some of these tests reproduce defects that are not yet fixed, so they
+fail by design. They are therefore not part of the default `./mvnw verify`, which Openfire's CI runs.
+
+The run writes its test reports and Openfire logs to `target/failsafe-reports/fmuc`.
+
 ### Configuring Openfire Version
 
 By default, the tests will use the `latest` tag of the Openfire Docker image. You can specify a different version by setting the `OPENFIRE_TAG` environment variable:
@@ -120,7 +134,8 @@ Server 2 (xmpp2.localhost.example):
 
 - **Choose the configurations with JUnit tags.** A test tagged `federation` (a test of stanzas sent between the
   servers) runs in all three configurations. A test tagged `stream-management` as well runs only in the Stream
-  Management configuration. A test without a tag runs only with dialback. No change to `pom.xml` is needed.
+  Management configuration. A test tagged `fmuc` runs only in the FMUC configuration (`-Pfmuc`), and never in the
+  default run. A test without a tag runs only with dialback. No change to `pom.xml` is needed.
 - **Skip a test of a feature that older Openfire versions don't have.** Openfire's maintenance branches (5.0 and 5.1)
   run this repository's tests in their CI too, so such a test must skip itself on those versions, with the reason, as
   `StreamManagementFederationIT` does: it checks the version that the server reports (XEP-0092).

@@ -20,6 +20,10 @@
         <!-- Openfire Version -->
         <openfire.version>latest</openfire.version>
 
+        <!-- Whether to skip the dialback, sasl-external and stream-management executions. The fmuc profile sets this, so
+             that it runs only the FMUC tests. -->
+        <openfire.it.skip-default-executions>false</openfire.it.skip-default-executions>
+
         <!-- Dependency Versions -->
         <junit.version>5.9.2</junit.version>
         <testcontainers.version>1.18.3</testcontainers.version>
@@ -150,7 +154,9 @@
                          - "federation": a test of stanzas sent between the servers, run with each way the servers can
                            authenticate to each other, and with Stream Management;
                          - "stream-management": a test that needs Stream Management on server-to-server connections and
-                           the relay between the servers, run only in the stream-management execution.
+                           the relay between the servers, run only in the stream-management execution;
+                         - "fmuc": a test of FMUC (XEP-0289), run only in the fmuc execution of the fmuc profile, which
+                           skips these three executions.
                          An untagged test runs only in the dialback execution. -->
                     <!-- The servers authenticate to each other with dialback (server-to-server TLS disabled). -->
                     <execution>
@@ -160,7 +166,8 @@
                             <goal>verify</goal>
                         </goals>
                         <configuration>
-                            <excludedGroups>stream-management</excludedGroups>
+                            <skipITs>${openfire.it.skip-default-executions}</skipITs>
+                            <excludedGroups>stream-management,fmuc</excludedGroups>
                             <systemPropertyVariables>
                                 <openfire.it.s2s-authentication>dialback</openfire.it.s2s-authentication>
                                 <openfire.it.log-directory>${project.build.directory}/failsafe-reports/dialback</openfire.it.log-directory>
@@ -178,8 +185,9 @@
                             <goal>verify</goal>
                         </goals>
                         <configuration>
+                            <skipITs>${openfire.it.skip-default-executions}</skipITs>
                             <groups>federation</groups>
-                            <excludedGroups>stream-management</excludedGroups>
+                            <excludedGroups>stream-management,fmuc</excludedGroups>
                             <systemPropertyVariables>
                                 <openfire.it.s2s-authentication>sasl-external</openfire.it.s2s-authentication>
                                 <openfire.it.log-directory>${project.build.directory}/failsafe-reports/sasl-external</openfire.it.log-directory>
@@ -197,7 +205,9 @@
                             <goal>verify</goal>
                         </goals>
                         <configuration>
+                            <skipITs>${openfire.it.skip-default-executions}</skipITs>
                             <groups>federation</groups>
+                            <excludedGroups>fmuc</excludedGroups>
                             <systemPropertyVariables>
                                 <openfire.it.s2s-authentication>sasl-external</openfire.it.s2s-authentication>
                                 <openfire.it.stream-management>true</openfire.it.stream-management>
@@ -232,6 +242,47 @@
             </plugin>
         </plugins>
     </build>
+
+    <profiles>
+        <!-- FMUC (XEP-0289, federated MUC): ./mvnw verify -Pfmuc runs only the tests tagged "fmuc", in an execution of
+             their own, with FMUC enabled and rooms muc2 (first server) and muc4 (second server) federated, and the
+             servers authenticating to each other with dialback. The tests characterise FMUC, and some fail by design
+             until the defects they reproduce are fixed, so they are not part of the default run, which Openfire CI
+             uses. -->
+        <profile>
+            <id>fmuc</id>
+            <properties>
+                <openfire.it.skip-default-executions>true</openfire.it.skip-default-executions>
+            </properties>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-failsafe-plugin</artifactId>
+                        <executions>
+                            <execution>
+                                <id>fmuc</id>
+                                <goals>
+                                    <goal>integration-test</goal>
+                                    <goal>verify</goal>
+                                </goals>
+                                <configuration>
+                                    <groups>fmuc</groups>
+                                    <systemPropertyVariables>
+                                        <openfire.it.s2s-authentication>dialback</openfire.it.s2s-authentication>
+                                        <openfire.it.fmuc>true</openfire.it.fmuc>
+                                        <openfire.it.log-directory>${project.build.directory}/failsafe-reports/fmuc</openfire.it.log-directory>
+                                    </systemPropertyVariables>
+                                    <reportsDirectory>${project.build.directory}/failsafe-reports/fmuc</reportsDirectory>
+                                    <summaryFile>${project.build.directory}/failsafe-reports/fmuc/failsafe-summary.xml</summaryFile>
+                                </configuration>
+                            </execution>
+                        </executions>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+    </profiles>
 
     <repositories>
         <repository>

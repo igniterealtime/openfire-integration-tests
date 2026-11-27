@@ -42,6 +42,10 @@ import java.util.Map;
  * Toxiproxy container on the network of the federated environment. A test can make the relay drop what it relays
  * ({@link #dropRelayed(String, RelayDirection)}) and break the connections through it
  * ({@link #breakRelayedConnections()}).
+ *
+ * When the system property {@value #FMUC_PROPERTY} is {@code true}, both servers have FMUC (XEP-0289, federated MUC)
+ * enabled, and room {@code muc2} on the first server is federated with room {@code muc4} on the second. Rooms
+ * {@code muc1} and {@code muc3} are not federated.
  */
 public class FederatedTestEnvironment {
     private static final Logger logger = LoggerFactory.getLogger(FederatedTestEnvironment.class);
@@ -68,6 +72,23 @@ public class FederatedTestEnvironment {
     // the relay is added to it for each server.
     private static final String STREAM_MANAGEMENT_OVERLAY = "stream-management.sql";
     private static final String STREAM_MANAGEMENT_OVERLAY_TARGET = "zz-stream-management.sql";
+
+    /**
+     * The system property that, when {@code true}, enables FMUC (XEP-0289) on both servers and federates room
+     * {@code muc2} on the first server with room {@code muc4} on the second.
+     */
+    public static final String FMUC_PROPERTY = "openfire.it.fmuc";
+
+    // The SQL overlay that enables FMUC and federates the rooms, and its target. The same script is applied to both
+    // servers: each of its room updates matches a room on one server only.
+    private static final String FMUC_OVERLAY = "fmuc.sql";
+    private static final String FMUC_OVERLAY_TARGET = "zz-fmuc.sql";
+
+    // The rooms that the FMUC overlay federates, and the unfederated rooms, on the conference service of each server.
+    public static final String FEDERATED_ROOM_1 = "muc2@conference." + FederatedTestEnvironment.XMPP1_DOMAIN;
+    public static final String FEDERATED_ROOM_2 = "muc4@conference." + FederatedTestEnvironment.XMPP2_DOMAIN;
+    public static final String UNFEDERATED_ROOM_1 = "muc1@conference." + FederatedTestEnvironment.XMPP1_DOMAIN;
+    public static final String UNFEDERATED_ROOM_2 = "muc3@conference." + FederatedTestEnvironment.XMPP2_DOMAIN;
 
     // The containers of the federated environment, as Docker Compose names them, and the services they run.
     private static final String COMPOSE_PROJECT = "openfire";
@@ -212,6 +233,15 @@ public class FederatedTestEnvironment {
     }
 
     /**
+     * Whether {@value #FMUC_PROPERTY} enables FMUC and federates the rooms.
+     *
+     * @return {@code true} if the property is {@code true}
+     */
+    static boolean isFmuc() {
+        return Boolean.parseBoolean(System.getProperty(FMUC_PROPERTY, "false"));
+    }
+
+    /**
      * Sets up SQL overlay directories with configuration files.
      *
      * Copies the script that configures how the servers authenticate to each other: with dialback, which disables
@@ -239,6 +269,12 @@ public class FederatedTestEnvironment {
                         + relayOverride(otherDomain));
             } else {
                 Files.deleteIfExists(streamManagementTarget);
+            }
+            final Path fmucTarget = Path.of("openfire-docker-compose/federation/sql/" + i + "/" + FMUC_OVERLAY_TARGET);
+            if (isFmuc()) {
+                Files.copy(Path.of("src/test/resources/docker/federation/" + FMUC_OVERLAY), fmucTarget, StandardCopyOption.REPLACE_EXISTING);
+            } else {
+                Files.deleteIfExists(fmucTarget);
             }
         }
     }
@@ -500,6 +536,7 @@ public class FederatedTestEnvironment {
         for (int i = 1; i <= 2; i++) {
             Files.deleteIfExists(Path.of("openfire-docker-compose/federation/sql/" + i + "/" + OVERLAY_TARGET));
             Files.deleteIfExists(Path.of("openfire-docker-compose/federation/sql/" + i + "/" + STREAM_MANAGEMENT_OVERLAY_TARGET));
+            Files.deleteIfExists(Path.of("openfire-docker-compose/federation/sql/" + i + "/" + FMUC_OVERLAY_TARGET));
         }
     }
 
