@@ -165,6 +165,7 @@ Server 2 (xmpp2.localhost.example):
   failure, and release it in order afterwards (`holdRelayed`, `releaseRelayed`, with Toxiproxy's latency toxic).
 - **Restarting a server.** `FederatedTestEnvironment.stopServer` and `startServer` stop and start one server's
   container, which keeps its files and its database, and wait until it accepts client connections again.
+  `killServer` kills the container instead (`docker kill`), as a crash would, so that Openfire does not shut down.
 
 
 ### Keeping Up to Date

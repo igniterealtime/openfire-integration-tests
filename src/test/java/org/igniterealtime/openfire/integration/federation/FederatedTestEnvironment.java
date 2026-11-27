@@ -50,8 +50,9 @@ import java.util.stream.Stream;
  * {@link #restoreRelay()}), or hold back everything it relays without closing anything, a silent network failure
  * ({@link #holdRelayed()}, {@link #releaseRelayed()}).
  *
- * A test can also stop one server and start it again ({@link #stopServer(String)}, {@link #startServer(String)}): its
- * container is stopped and started, so that it keeps its database and its files.
+ * A test can also stop or kill one server and start it again ({@link #stopServer(String)}, {@link #killServer(String)},
+ * {@link #startServer(String)}): its container is stopped (or killed) and started, so that it keeps its database and
+ * its files.
  *
  * When the system property {@value #FMUC_PROPERTY} is {@code true}, both servers have FMUC (XEP-0289, federated MUC)
  * enabled, and room {@code muc2} on the first server is federated with room {@code muc4} on the second. Rooms
@@ -589,7 +590,21 @@ public class FederatedTestEnvironment {
     }
 
     /**
-     * Starts a server that {@link #stopServer(String)} stopped, and waits until it accepts client connections, which
+     * Kills a server, as a crash or a power cut would: its container is killed (a SIGKILL, so Openfire does not shut
+     * down and sends nothing), and keeps its files; the server's database keeps running. The operating system closes
+     * the server's TCP connections as the process ends, so the other server and the relay see them close.
+     *
+     * @param domain the domain of the server
+     * @throws IOException if the docker command cannot be run
+     * @throws InterruptedException if the thread is interrupted while waiting for the command
+     */
+    public static void killServer(final String domain) throws IOException, InterruptedException {
+        logger.info("Killing the server of {}...", domain);
+        docker(true, "kill", container(SERVICES.get(domain)));
+    }
+
+    /**
+     * Starts a server that {@link #stopServer(String)} stopped or {@link #killServer(String)} killed, and waits until it accepts client connections, which
      * is what the image's health check tests. The health check itself runs only once a minute, so it is run here
      * directly, every second. Does nothing but wait when the server is already running.
      *

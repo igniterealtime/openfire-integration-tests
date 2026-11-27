@@ -21,14 +21,15 @@ import static org.igniterealtime.openfire.integration.federation.FederatedTestEn
 /**
  * Integration tests of how FMUC (XEP-0289, federated MUC) recovers when something interrupts it: the link between the
  * servers goes down and comes back (closed connections that both servers see, or a silent failure in which connections
- * stay open and nothing gets through), a server is restarted, federation is switched off and on again (on the room, or
- * for the whole server), and a client drops its connection without leaving the room.
+ * stay open and nothing gets through), a server is restarted (stopped, or killed as in a crash), federation is switched
+ * off and on again (on the room, or for the whole server), and a client drops its connection without leaving the room.
  *
  * Each test first puts one user in each federated room and waits until messages cross in both directions
  * ({@link #federate()}). What a test changes is undone after it, whether it passed or not ({@link #restore()}): the
- * link is brought back up, a stopped server is started again, the system property is set back, and federation of both
- * rooms is switched off and on again in the admin console once their users have left, which clears what each server
- * remembers of the federation, so that a test that leaves the federation broken does not break the tests that follow.
+ * link is brought back up, a stopped or killed server is started again, the system properties are set back, and
+ * federation of both rooms is switched off and on again in the admin console once their users have left, which clears
+ * what each server remembers of the federation, so that a test that leaves the federation broken does not break the
+ * tests that follow.
  *
  * Several of these tests fail on Openfire 5.2.0 and earlier, as FMUC is an experimental feature with known defects
  * (OF-2947, OF-2908, OF-2909). Each failure message says what a user expected and what they saw. The tests also log
@@ -439,7 +440,7 @@ public class FmucResilienceIT extends BaseFmucIT {
      */
     @Test
     void roomRecoversAfterJoiningServerRestarts() throws Exception {
-        assertRecoversAfterRestart(FIRST, SECOND);
+        assertRecoversAfterRestart(FIRST, SECOND, Shutdown.GRACEFUL);
     }
 
     /**
@@ -449,20 +450,63 @@ public class FmucResilienceIT extends BaseFmucIT {
      */
     @Test
     void roomRecoversAfterJoinedServerRestarts() throws Exception {
-        assertRecoversAfterRestart(SECOND, FIRST);
+        assertRecoversAfterRestart(SECOND, FIRST, Shutdown.GRACEFUL);
     }
 
-    private void assertRecoversAfterRestart(Side restartedSide, Side survivingSide) throws Exception {
+    /**
+     * As {@link #roomRecoversAfterJoiningServerRestarts()}, with the first server killed (a crash: Openfire does not
+     * shut down) rather than stopped.
+     */
+    @Test
+    void roomRecoversAfterJoiningServerCrashes() throws Exception {
+        assertRecoversAfterRestart(FIRST, SECOND, Shutdown.CRASH);
+    }
+
+    /**
+     * As {@link #roomRecoversAfterJoinedServerRestarts()}, with the second server killed (a crash: Openfire does not
+     * shut down) rather than stopped.
+     */
+    @Test
+    void roomRecoversAfterJoinedServerCrashes() throws Exception {
+        assertRecoversAfterRestart(SECOND, FIRST, Shutdown.CRASH);
+    }
+
+    /**
+     * How a server goes down before it is started again: stopped, so that Openfire shuts down as on a host shutdown, or
+     * killed, as in a crash, so that Openfire does nothing more.
+     */
+    private enum Shutdown {
+        GRACEFUL("was restarted", "stopped"),
+        CRASH("crashed and was started again", "crashed");
+
+        private final String restarted;
+        private final String down;
+
+        Shutdown(String restarted, String down) {
+            this.restarted = restarted;
+            this.down = down;
+        }
+
+        void apply(Side side) throws Exception {
+            if (this == GRACEFUL) {
+                stopServer(side.domain());
+            } else {
+                killServer(side.domain());
+            }
+        }
+    }
+
+    private void assertRecoversAfterRestart(Side restartedSide, Side survivingSide, Shutdown shutdown) throws Exception {
         // Arrange
         final Federated federated = federate();
         final Occupant survivor = federated.on(survivingSide);
         final Occupant leaving = federated.on(restartedSide);
 
         // Act: the server goes down, and the user who stays up sends a message.
-        stopServer(restartedSide.domain());
+        shutdown.apply(restartedSide);
         final boolean remoteOccupantLeft = survivor.awaitOccupant(leaving.nickname, false, SERVER_DOWN_OBSERVATION);
-        logger.info("Observed: after {} stopped, {} in {} {} {} leave within {} seconds; occupants seen: {}.",
-                restartedSide.description(), survivor.nickname, survivingSide.where(),
+        logger.info("Observed: after {} {}, {} in {} {} {} leave within {} seconds; occupants seen: {}.",
+                restartedSide.description(), shutdown.down, survivor.nickname, survivingSide.where(),
                 remoteOccupantLeft ? "saw" : "did not see", leaving.nickname, SERVER_DOWN_OBSERVATION.toSeconds(),
                 survivor.describeOccupants());
 
@@ -486,13 +530,13 @@ public class FmucResilienceIT extends BaseFmucIT {
                                 && leaving.nickname.equals(presence.getFrom().getResourceOrEmpty().toString()));
             }
         }, ABSENCE_WINDOW) && survivor.seesOccupant(leaving.nickname);
-        logger.info("Observed: after {} restarted, {} saw the occupants {} and {} saw {}.", restartedSide.description(),
+        logger.info("Observed: after {} {}, {} saw the occupants {} and {} saw {}.", restartedSide.description(), shutdown.restarted,
                 rejoined.nickname, rejoined.describeOccupants(), survivor.nickname, survivor.describeOccupants());
 
         // Assert
         final boolean fromRestarted = restartedSide == FIRST ? crossing.firstToSecond() : crossing.secondToFirst();
         final boolean toRestarted = restartedSide == FIRST ? crossing.secondToFirst() : crossing.firstToSecond();
-        final String context = "After " + restartedSide.description() + " was restarted and " + rejoined.nickname
+        final String context = "After " + restartedSide.description() + " " + shutdown.restarted + " and " + rejoined.nickname
                 + " reconnected and rejoined " + restartedSide.where() + ", ";
         Assertions.assertAll(
                 () -> Assertions.assertTrue(fromRestarted, context + "a user in " + survivingSide.where()
@@ -508,7 +552,7 @@ public class FmucResilienceIT extends BaseFmucIT {
                         + " while " + restartedSide.description() + " was down, and expected the room to show it, but it did not."),
                 () -> Assertions.assertTrue(survivorSeesRejoined, context + survivor.nickname + " in " + survivingSide.where()
                         + " expected to see " + rejoined.nickname + " come back (a new presence of theirs in the room), but did not"
-                        + (remoteOccupantLeft ? "." : "; nor had they seen them leave when " + restartedSide.description() + " stopped.")
+                        + (remoteOccupantLeft ? "." : "; nor had they seen them leave when " + restartedSide.description() + " " + shutdown.down + ".")
                         + " The occupants they saw: " + survivor.describeOccupants() + "."));
     }
 
