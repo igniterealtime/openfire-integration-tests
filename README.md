@@ -160,8 +160,9 @@ Server 2 (xmpp2.localhost.example):
   container (`openfire-s2s-relay`), which joins the network of the `xmpp1` container as `s2s-relay` and reaches the
   servers by their Compose service names. `FederatedTestEnvironment` defines its settings (the system property
   `openfire.it.s2s-relay` enables it without Stream Management), and lets a test make it drop what it relays
-  (`dropRelayed`), break the connections through it (`breakRelayedConnections`), or take the link down and up again
-  (`cutRelay`, `restoreRelay`).
+  (`dropRelayed`), break the connections through it (`breakRelayedConnections`), take the link down and up again
+  (`cutRelay`, `restoreRelay`), or hold back everything it relays without closing any connection, a silent network
+  failure, and release it in order afterwards (`holdRelayed`, `releaseRelayed`, with Toxiproxy's latency toxic).
 - **Restarting a server.** `FederatedTestEnvironment.stopServer` and `startServer` stop and start one server's
   container, which keeps its files and its database, and wait until it accepts client connections again.
 

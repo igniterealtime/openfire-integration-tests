@@ -14,6 +14,7 @@ import java.nio.file.StandardCopyOption;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Stream;
@@ -46,7 +47,8 @@ import java.util.stream.Stream;
  * reaches the other through a relay: a Toxiproxy container on the network of the federated environment. A test can make
  * the relay drop what it relays ({@link #dropRelayed(String, RelayDirection)}), break the connections through it
  * ({@link #breakRelayedConnections()}), or take the link between the servers down and up again ({@link #cutRelay()},
- * {@link #restoreRelay()}).
+ * {@link #restoreRelay()}), or hold back everything it relays without closing anything, a silent network failure
+ * ({@link #holdRelayed()}, {@link #releaseRelayed()}).
  *
  * A test can also stop one server and start it again ({@link #stopServer(String)}, {@link #startServer(String)}): its
  * container is stopped and started, so that it keeps its database and its files.
@@ -139,6 +141,11 @@ public class FederatedTestEnvironment {
     private static final Map<String, Integer> RELAY_PORTS = Map.of(FederatedTestEnvironment.XMPP1_DOMAIN, 5270, FederatedTestEnvironment.XMPP2_DOMAIN, 5269);
     private static final int SERVER_PORT = 5269;
     private static ToxiproxyClient relay;
+
+    // The name of the toxics with which holdRelayed() holds back what the relay relays, and how long they hold it: far
+    // longer than any test, so that the data is held until releaseRelayed() removes them.
+    private static final String HOLD_TOXIC = "hold";
+    private static final Duration HOLD_LATENCY = Duration.ofHours(1);
 
     /**
      * What the relay drops, on the connections to a server: what the server that opened the connection sends on it, or
@@ -453,6 +460,55 @@ public class FederatedTestEnvironment {
     }
 
     /**
+     * Holds back, from now on, everything that the relay relays in both directions on every connection between the
+     * servers, without closing any connection, until {@link #releaseRelayed()}: a silent network failure. Nothing gets
+     * through, and neither server is told.
+     *
+     * This uses Toxiproxy's latency toxic (Toxiproxy 2.12.0, toxics/latency.go), with a latency far longer than any test,
+     * on both directions of each server's proxy. The relay goes on reading what each server sends, so each server's TCP
+     * stack sees its data acknowledged and its writes succeed, and holds the data in order instead of passing it on. A
+     * connection that a server opens during the failure is accepted by the relay and connected to the other server, and
+     * what either side sends on it is held too. A server that closes a connection during the failure (an orderly close)
+     * is seen by the other server only once what was held before it has been passed on.
+     *
+     * This is how a network outage that TCP rides out looks to the servers: TCP retransmits what is unacknowledged and
+     * delivers it, in order, once the network is back, and nothing tells the application in the meantime. What it does
+     * not reproduce: TCP giving up on a connection whose data has gone unacknowledged for long enough (about 15 minutes
+     * with Linux's defaults), and connection attempts during the failure timing out rather than being accepted.
+     *
+     * The timeout toxic, which {@link #dropRelayed(String, RelayDirection)} uses, is not suitable here: it discards the
+     * data, and removing it closes the connection (TimeoutToxic.Cleanup), so ending the failure would also close every
+     * connection between the servers.
+     *
+     * @throws IOException if the relay cannot be configured
+     */
+    public static void holdRelayed() throws IOException {
+        for (final Proxy proxy : serverToServerProxies()) {
+            for (final ToxicDirection direction : ToxicDirection.values()) {
+                proxy.toxics().latency(HOLD_TOXIC + "-" + direction.name().toLowerCase(), direction, HOLD_LATENCY.toMillis());
+            }
+        }
+    }
+
+    /**
+     * Ends the silent network failure that {@link #holdRelayed()} started: the relay removes the latency toxics, which
+     * passes on what it held, at once and in order (Toxiproxy forwards the data that a latency toxic holds when the toxic
+     * is removed), and relays as normal from then on. Connections stay open, unless a server closed one during the
+     * failure.
+     *
+     * @throws IOException if the relay cannot be configured
+     */
+    public static void releaseRelayed() throws IOException {
+        for (final Proxy proxy : serverToServerProxies()) {
+            for (final var toxic : proxy.toxics().getAll()) {
+                if (toxic.getName().startsWith(HOLD_TOXIC)) {
+                    toxic.remove();
+                }
+            }
+        }
+    }
+
+    /**
      * Breaks every connection through the relay, without closing the streams on them: the relay closes each in an
      * orderly way (TCP FIN) towards both servers, and drops nothing from then on. What was in flight is lost.
      * Connections made later are relayed as normal.
@@ -500,6 +556,17 @@ public class FederatedTestEnvironment {
             }
             proxy.enable();
         }
+    }
+
+    /**
+     * The relay's proxies for the connections between the servers (one for each server, named after its domain).
+     */
+    private static List<Proxy> serverToServerProxies() throws IOException {
+        final List<Proxy> proxies = new ArrayList<>();
+        for (final String domain : RELAY_PORTS.keySet()) {
+            proxies.add(relay.getProxy(domain));
+        }
+        return proxies;
     }
 
     private static void removeRelay() throws IOException, InterruptedException {

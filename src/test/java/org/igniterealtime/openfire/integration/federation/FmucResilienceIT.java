@@ -20,8 +20,9 @@ import static org.igniterealtime.openfire.integration.federation.FederatedTestEn
 
 /**
  * Integration tests of how FMUC (XEP-0289, federated MUC) recovers when something interrupts it: the link between the
- * servers goes down and comes back, a server is restarted, federation is switched off and on again (on the room, or for
- * the whole server), and a client drops its connection without leaving the room.
+ * servers goes down and comes back (closed connections that both servers see, or a silent failure in which connections
+ * stay open and nothing gets through), a server is restarted, federation is switched off and on again (on the room, or
+ * for the whole server), and a client drops its connection without leaving the room.
  *
  * Each test first puts one user in each federated room and waits until messages cross in both directions
  * ({@link #federate()}). What a test changes is undone after it, whether it passed or not ({@link #restore()}): the
@@ -90,16 +91,71 @@ public class FmucResilienceIT extends BaseFmucIT {
     }
 
     /**
-     * Whether probes sent in each direction were seen on the other side.
+     * Whether probes sent in each direction were seen on the other side, and how long after the first probe the first
+     * one to be seen was sent (null if none was seen), to within the interval between probes.
      */
-    private record Crossing(boolean firstToSecond, boolean secondToFirst) {
+    private record Crossing(boolean firstToSecond, boolean secondToFirst, Duration firstToSecondAfter, Duration secondToFirstAfter) {
         boolean both() {
             return firstToSecond && secondToFirst;
         }
     }
 
+    /**
+     * A silent network failure between the servers: how long it lasts, and the setting of the server-to-server idle
+     * timeout ({@value #SERVER_IDLE_PROPERTY}) during the test, or null to leave Openfire's default (30 minutes).
+     *
+     * Nothing in Openfire detects a dead server-to-server connection sooner than that idle timeout. Openfire sends no
+     * keep-alive on server-to-server connections: the XMPP ping that NettyIdleStateKeepAliveHandler sends to an idle
+     * connection is for client connections only. Netty's IdleStateHandler, set up with half the idle timeout when a
+     * connection is opened (NettyServerInitializer, NettySessionInitializer), marks a connection that has read nothing
+     * for that long, and NettyIdleStateKeepAliveHandler closes it when it is still silent at the next event; each
+     * server's ServerCleanupTask (LocalSessionManager for incoming sessions, RoutingTableImpl for outgoing ones) also
+     * closes sessions inactive for longer than the timeout, every three minutes. TCP keep-alive (on, with the operating
+     * system's default of two hours before the first probe) is answered by the relay, as a real network's routers would
+     * not, and is far longer anyway. RemoteServerManager's socket timeout (xmpp.server.read.timeout, two minutes)
+     * applies only while dialback is negotiated.
+     *
+     * SHORT is far shorter than the default idle timeout. LONG is longer than an idle timeout lowered to one minute for
+     * the test, as a failure longer than 30 minutes cannot be part of the test run: with it, Openfire closes the silent
+     * connections during the failure, as it would after 30 minutes with its default setting.
+     */
+    private enum SilentOutage {
+        SHORT(Duration.ofSeconds(20), null),
+        LONG(Duration.ofSeconds(120), Duration.ofSeconds(60));
+
+        private final Duration length;
+        private final Duration idleTimeout;
+
+        SilentOutage(Duration length, Duration idleTimeout) {
+            this.length = length;
+            this.idleTimeout = idleTimeout;
+        }
+
+        String describe() {
+            return "a silent network failure of " + length.toSeconds() + " seconds between the servers (connections left open, nothing "
+                    + "getting through)" + (idleTimeout == null ? "" : ", with the server-to-server idle timeout lowered to "
+                    + idleTimeout.toSeconds() + " seconds");
+        }
+    }
+
+    /**
+     * What happened during a silent network failure: the message sent on each side during it, and what each user saw
+     * at its end, just before it ended.
+     */
+    private record SilentFailure(String fromFirst, String fromSecond, boolean firstSeesSecond, boolean secondSeesFirst,
+                                 int firstErrors, int secondErrors, boolean fromFirstArrivedDuring, boolean fromSecondArrivedDuring) {
+    }
+
+    // The system property that sets how long a server-to-server connection may stay silent before Openfire closes it.
+    private static final String SERVER_IDLE_PROPERTY = "xmpp.server.session.idle";
+
+    // Openfire's default for SERVER_IDLE_PROPERTY, in milliseconds, which a test that lowers it sets back.
+    private static final long DEFAULT_SERVER_IDLE_MILLIS = Duration.ofMinutes(30).toMillis();
+
     // What a test changed, for restore() to undo.
     private boolean relayCut;
+    private boolean relayHeld;
+    private boolean serverIdleTimeoutLowered;
     private final Set<Side> propertySwitchedOff = new HashSet<>();
 
     // --- The link between the servers goes down and comes back (OF-2947) -----------------------------------------
@@ -188,6 +244,191 @@ public class FmucResilienceIT extends BaseFmucIT {
         restoreRelay();
         relayCut = false;
         return List.of(fromFirst, fromSecond);
+    }
+
+    // --- A silent network failure: connections stay open, nothing gets through (OF-2947) ---------------------------
+
+    /**
+     * After a silent network failure of 20 seconds between the servers, with a message sent on each side during it, a
+     * new message sent in either room is seen in the other. The failure is the relay holding back everything it
+     * relays, without closing any connection (FederatedTestEnvironment.holdRelayed), as during a network outage that TCP
+     * rides out. The time it took is logged ("Observed: after ... probe round(s)").
+     */
+    @Test
+    void newMessagesCrossAfterShortSilentNetworkFailure() throws Exception {
+        assertNewMessagesCrossAfterSilentFailure(SilentOutage.SHORT);
+    }
+
+    /**
+     * As {@link #newMessagesCrossAfterShortSilentNetworkFailure()}, with a failure of 120 seconds and the
+     * server-to-server idle timeout lowered to 60 seconds, so that Openfire closes the silent connections during the
+     * failure.
+     */
+    @Test
+    void newMessagesCrossAfterLongSilentNetworkFailure() throws Exception {
+        assertNewMessagesCrossAfterSilentFailure(SilentOutage.LONG);
+    }
+
+    /**
+     * A message sent in either room during a silent network failure of 20 seconds is seen in the other room once the
+     * failure ends. The relay passes on what it held when the failure ends, over the connections on which it was sent,
+     * which are still open: what TCP does after an outage that it rides out.
+     */
+    @Test
+    void messagesSentDuringShortSilentNetworkFailureArrive() throws Exception {
+        assertMessagesSentDuringSilentFailureArrive(SilentOutage.SHORT);
+    }
+
+    /**
+     * As {@link #messagesSentDuringShortSilentNetworkFailureArrive()}, with a failure of 120 seconds and the
+     * server-to-server idle timeout lowered to 60 seconds, so that Openfire closes the silent connections during the
+     * failure.
+     */
+    @Test
+    void messagesSentDuringLongSilentNetworkFailureArrive() throws Exception {
+        assertMessagesSentDuringSilentFailureArrive(SilentOutage.LONG);
+    }
+
+    /**
+     * During a silent network failure of 20 seconds, each user still sees the other in the room and is shown no error:
+     * nothing has been refused, and what they send is delivered once the network is back
+     * ({@link #messagesSentDuringShortSilentNetworkFailureArrive()}). What each user saw is observed at the end of the
+     * failure, just before it ends.
+     */
+    @Test
+    void usersSeeNoChangeDuringShortSilentNetworkFailure() throws Exception {
+        assertUsersSeeNoChangeDuringSilentFailure(SilentOutage.SHORT);
+    }
+
+    /**
+     * As {@link #usersSeeNoChangeDuringShortSilentNetworkFailure()}, with a failure of 120 seconds and the
+     * server-to-server idle timeout lowered to 60 seconds, so that Openfire closes the silent connections during the
+     * failure.
+     */
+    @Test
+    void usersSeeNoChangeDuringLongSilentNetworkFailure() throws Exception {
+        assertUsersSeeNoChangeDuringSilentFailure(SilentOutage.LONG);
+    }
+
+    private void assertNewMessagesCrossAfterSilentFailure(SilentOutage outage) throws Exception {
+        // Arrange
+        final Federated federated = federate(outage);
+
+        // Act
+        silentNetworkFailure(federated, outage);
+        final Crossing crossing = awaitCrossing(federated.first(), federated.second(), RECOVERY_TIMEOUT);
+
+        // Assert
+        final String context = "After " + outage.describe() + " ended, ";
+        Assertions.assertAll(
+                () -> Assertions.assertTrue(crossing.firstToSecond(), context + "a user in " + SECOND.where() + " expected to see new "
+                        + "messages that " + federated.first().nickname + " sent in " + FIRST.where() + ", but saw none of those sent over "
+                        + RECOVERY_TIMEOUT.toSeconds() + " seconds."),
+                () -> Assertions.assertTrue(crossing.secondToFirst(), context + "a user in " + FIRST.where() + " expected to see new "
+                        + "messages that " + federated.second().nickname + " sent in " + SECOND.where() + ", but saw none of those sent over "
+                        + RECOVERY_TIMEOUT.toSeconds() + " seconds."));
+    }
+
+    private void assertMessagesSentDuringSilentFailureArrive(SilentOutage outage) throws Exception {
+        // Arrange
+        final Federated federated = federate(outage);
+
+        // Act
+        final SilentFailure failure = silentNetworkFailure(federated, outage);
+        final Crossing crossing = awaitCrossing(federated.first(), federated.second(), RECOVERY_TIMEOUT);
+        final boolean firstMessageArrived = federated.second().awaitBody(failure.fromFirst(), ABSENCE_WINDOW).isPresent();
+        final boolean secondMessageArrived = federated.first().awaitBody(failure.fromSecond(), ABSENCE_WINDOW).isPresent();
+
+        // Assert
+        final String newMessages = crossing.both() ? "New messages crossed in both directions after the failure ended."
+                : "New messages did not cross in both directions either after the failure ended (" + describe(crossing) + ").";
+        Assertions.assertAll(
+                () -> Assertions.assertTrue(firstMessageArrived, "A user in " + SECOND.where() + " expected to see the message that "
+                        + federated.first().nickname + " sent in " + FIRST.where() + " during " + outage.describe()
+                        + ", once it ended, but did not see it within " + RECOVERY_TIMEOUT.plus(ABSENCE_WINDOW).toSeconds()
+                        + " seconds. " + newMessages),
+                () -> Assertions.assertTrue(secondMessageArrived, "A user in " + FIRST.where() + " expected to see the message that "
+                        + federated.second().nickname + " sent in " + SECOND.where() + " during " + outage.describe()
+                        + ", once it ended, but did not see it within " + RECOVERY_TIMEOUT.plus(ABSENCE_WINDOW).toSeconds()
+                        + " seconds. " + newMessages));
+    }
+
+    private void assertUsersSeeNoChangeDuringSilentFailure(SilentOutage outage) throws Exception {
+        // Arrange
+        final Federated federated = federate(outage);
+
+        // Act
+        final SilentFailure failure = silentNetworkFailure(federated, outage);
+
+        // Assert
+        final String context = "At the end of " + outage.describe() + ", ";
+        Assertions.assertAll(
+                () -> Assertions.assertTrue(failure.firstSeesSecond(), context + federated.first().nickname + " in " + FIRST.where()
+                        + " expected still to see " + federated.second().nickname + " in the room, but no longer did."),
+                () -> Assertions.assertTrue(failure.secondSeesFirst(), context + federated.second().nickname + " in " + SECOND.where()
+                        + " expected still to see " + federated.first().nickname + " in the room, but no longer did."),
+                () -> Assertions.assertEquals(0, failure.firstErrors(), context + federated.first().nickname + " in " + FIRST.where()
+                        + " expected no error from the room, as nothing was refused, but received " + failure.firstErrors() + "."),
+                () -> Assertions.assertEquals(0, failure.secondErrors(), context + federated.second().nickname + " in " + SECOND.where()
+                        + " expected no error from the room, as nothing was refused, but received " + failure.secondErrors() + "."));
+    }
+
+    /**
+     * As {@link #federate()}, with the server-to-server idle timeout first set as the outage asks. A lowered idle
+     * timeout applies only to connections opened after it is set, so the connections between the servers are closed
+     * first, and federation then opens new ones.
+     */
+    private Federated federate(SilentOutage outage) throws Exception {
+        if (outage.idleTimeout != null) {
+            serverIdleTimeoutLowered = true;
+            for (final Side side : List.of(FIRST, SECOND)) {
+                side.console().setSystemProperty(SERVER_IDLE_PROPERTY, Long.toString(outage.idleTimeout.toMillis()));
+            }
+            breakRelayedConnections();
+        }
+        return federate();
+    }
+
+    /**
+     * Starts a silent network failure between the servers, sends a message in each room straight away, waits until the
+     * failure has lasted as long as the outage says, records what each user sees, and ends the failure.
+     */
+    private SilentFailure silentNetworkFailure(Federated federated, SilentOutage outage) throws Exception {
+        final int firstErrorsBefore = federated.first().errors.size();
+        final int secondErrorsBefore = federated.second().errors.size();
+        logger.info("Starting {}.", outage.describe());
+        holdRelayed();
+        relayHeld = true;
+        final Instant start = Instant.now();
+
+        final String fromFirst = prefix + "sent-during-silent-failure-on-" + FIRST.domain();
+        final String fromSecond = prefix + "sent-during-silent-failure-on-" + SECOND.domain();
+        federated.first().room.sendMessage(fromFirst);
+        federated.second().room.sendMessage(fromSecond);
+        Assertions.assertTrue(federated.first().awaitBody(fromFirst, DELIVERY_TIMEOUT).isPresent(),
+                "The sender did not see its own message in " + FIRST.where() + " during the failure, so the test could not show anything.");
+        Assertions.assertTrue(federated.second().awaitBody(fromSecond, DELIVERY_TIMEOUT).isPresent(),
+                "The sender did not see its own message in " + SECOND.where() + " during the failure, so the test could not show anything.");
+        final Duration remaining = Duration.between(Instant.now(), start.plus(outage.length));
+        if (!remaining.isNegative()) {
+            Thread.sleep(remaining.toMillis());
+        }
+
+        final SilentFailure failure = new SilentFailure(fromFirst, fromSecond,
+                federated.first().seesOccupant(federated.second().nickname),
+                federated.second().seesOccupant(federated.first().nickname),
+                federated.first().errors.size() - firstErrorsBefore,
+                federated.second().errors.size() - secondErrorsBefore,
+                hasBody(federated.second(), fromFirst), hasBody(federated.first(), fromSecond));
+        logger.info("Observed: at the end of {}: {} saw the occupants {} and {} saw {}; error messages received during it: {} and {}; "
+                        + "messages sent during it already seen on the other side: {} and {}.",
+                outage.describe(), federated.first().nickname, federated.first().describeOccupants(),
+                federated.second().nickname, federated.second().describeOccupants(), failure.firstErrors(), failure.secondErrors(),
+                failure.fromFirstArrivedDuring(), failure.fromSecondArrivedDuring());
+        logger.info("Ending the silent network failure.");
+        releaseRelayed();
+        relayHeld = false;
+        return failure;
     }
 
     // --- A server is restarted (OF-2908) -------------------------------------------------------------------------
@@ -437,30 +678,52 @@ public class FmucResilienceIT extends BaseFmucIT {
     private Crossing awaitCrossing(Occupant first, Occupant second, Duration timeout) throws Exception {
         final List<String> fromFirst = new ArrayList<>();
         final List<String> fromSecond = new ArrayList<>();
-        final Instant deadline = Instant.now().plus(timeout);
-        boolean firstToSecond = false;
-        boolean secondToFirst = false;
+        final List<Instant> sentAt = new ArrayList<>();
+        final Instant start = Instant.now();
+        final Instant deadline = start.plus(timeout);
+        Duration firstToSecondAfter = null;
+        Duration secondToFirstAfter = null;
         int probes = 0;
         while (true) {
             probes++;
-            if (!firstToSecond) {
+            sentAt.add(Instant.now());
+            if (firstToSecondAfter == null) {
                 fromFirst.add(prefix + "recovery-probe-" + probes + "-from-" + FIRST.domain());
                 send(first, fromFirst.get(fromFirst.size() - 1));
             }
-            if (!secondToFirst) {
+            if (secondToFirstAfter == null) {
                 fromSecond.add(prefix + "recovery-probe-" + probes + "-from-" + SECOND.domain());
                 send(second, fromSecond.get(fromSecond.size() - 1));
             }
             Thread.sleep(PROBE_INTERVAL.toMillis());
-            firstToSecond = firstToSecond || fromFirst.stream().anyMatch(body -> hasBody(second, body));
-            secondToFirst = secondToFirst || fromSecond.stream().anyMatch(body -> hasBody(first, body));
-            if ((firstToSecond && secondToFirst) || !Instant.now().isBefore(deadline)) {
+            if (firstToSecondAfter == null) {
+                firstToSecondAfter = firstSeen(fromFirst, second, sentAt, start);
+            }
+            if (secondToFirstAfter == null) {
+                secondToFirstAfter = firstSeen(fromSecond, first, sentAt, start);
+            }
+            if ((firstToSecondAfter != null && secondToFirstAfter != null) || !Instant.now().isBefore(deadline)) {
                 break;
             }
         }
-        final Crossing crossing = new Crossing(firstToSecond, secondToFirst);
-        logger.info("Observed: after {} probe round(s), {}.", probes, describe(crossing));
+        final Crossing crossing = new Crossing(firstToSecondAfter != null, secondToFirstAfter != null, firstToSecondAfter, secondToFirstAfter);
+        logger.info("Observed: after {} probe round(s), {}; the first probe seen from {} was sent {} s after the first probe, the first seen from {} {} s after it.",
+                probes, describe(crossing), FIRST.where(), crossing.firstToSecondAfter() == null ? "-" : crossing.firstToSecondAfter().toSeconds(),
+                SECOND.where(), crossing.secondToFirstAfter() == null ? "-" : crossing.secondToFirstAfter().toSeconds());
         return crossing;
+    }
+
+    /**
+     * The time after the first probe round at which the earliest of the probes that the recipient has seen was sent, or
+     * null if it has seen none. Probes are sent one per round, so the n-th probe in the list was sent in the n-th round.
+     */
+    private static Duration firstSeen(List<String> probes, Occupant recipient, List<Instant> sentAt, Instant start) {
+        for (int i = 0; i < probes.size(); i++) {
+            if (hasBody(recipient, probes.get(i))) {
+                return Duration.between(start, sentAt.get(i));
+            }
+        }
+        return null;
     }
 
     private static void send(Occupant sender, String body) {
@@ -505,10 +768,24 @@ public class FmucResilienceIT extends BaseFmucIT {
                 relayCut = false;
             }
         });
+        attempt(problems, () -> {
+            if (relayHeld) {
+                releaseRelayed();
+                relayHeld = false;
+            }
+        });
         for (final Side side : List.of(FIRST, SECOND)) {
             attempt(problems, () -> startServer(side.domain()));
         }
         attempt(problems, this::leaveAndDisconnect);
+        if (serverIdleTimeoutLowered) {
+            // The connections opened while the idle timeout was lowered keep it, so they are closed too.
+            for (final Side side : List.of(FIRST, SECOND)) {
+                attempt(problems, () -> side.console().setSystemProperty(SERVER_IDLE_PROPERTY, Long.toString(DEFAULT_SERVER_IDLE_MILLIS)));
+            }
+            attempt(problems, FederatedTestEnvironment::breakRelayedConnections);
+            serverIdleTimeoutLowered = false;
+        }
         for (final Side side : List.copyOf(propertySwitchedOff)) {
             attempt(problems, () -> {
                 side.console().setSystemProperty(FMUC_ENABLED_PROPERTY, "true");
