@@ -93,6 +93,14 @@ first server is federated with room `muc4` on the second (`muc2` joins `muc4`, i
 `muc3` are not federated. The SQL overlay `src/test/resources/docker/federation/fmuc.sql` sets this up, with the values
 that the admin console's Federation page of a room stores.
 
+The FMUC run also installs the [Monitoring plugin](https://github.com/igniterealtime/openfire-monitoring-plugin) on
+both servers, as it provides Message Archive Management ([XEP-0313](https://xmpp.org/extensions/xep-0313.html)) on MUC
+rooms, with which `FmucHistoryIT` searches the history of the federated rooms. The profile copies the version that the
+property `monitoring-plugin.version` names (2.8.0, which needs Openfire 5.1.0 or later) from the Ignite Realtime Maven
+repository to `target/fmuc-plugins`, and `FederatedTestEnvironment` copies it into each running server and waits until
+the server's log reports that it has loaded it. Openfire looks for new plugins every 20 seconds, so this adds up to half
+a minute to the start of the run. The plugin is not installed in the default run.
+
 FMUC is an experimental feature of Openfire, and some of these tests reproduce defects that are not yet fixed, so they
 fail by design. They are therefore not part of the default `./mvnw verify`, which Openfire's CI runs.
 

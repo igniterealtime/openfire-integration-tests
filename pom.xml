@@ -66,6 +66,12 @@
         </dependency>
         <dependency>
             <groupId>org.igniterealtime.smack</groupId>
+            <artifactId>smack-experimental</artifactId>
+            <version>${smack.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.igniterealtime.smack</groupId>
             <artifactId>smack-resolver-javax</artifactId>
             <version>${smack.version}</version>
             <scope>test</scope>
@@ -253,9 +259,42 @@
             <id>fmuc</id>
             <properties>
                 <openfire.it.skip-default-executions>true</openfire.it.skip-default-executions>
+                <!-- The Monitoring plugin, installed on both servers for Message Archive Management (XEP-0313) on the
+                     rooms. 2.8.0 requires Openfire 5.1.0 or later. -->
+                <monitoring-plugin.version>2.8.0</monitoring-plugin.version>
+                <openfire.it.fmuc.plugin-directory>${project.build.directory}/fmuc-plugins</openfire.it.fmuc.plugin-directory>
             </properties>
             <build>
                 <plugins>
+                    <!-- Copies the Openfire plugins that the FMUC tests need from the Ignite Realtime repository, under the
+                         name that Openfire gives the plugin, for FederatedTestEnvironment to install. -->
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-dependency-plugin</artifactId>
+                        <version>3.6.1</version>
+                        <executions>
+                            <execution>
+                                <id>fmuc-plugins</id>
+                                <phase>pre-integration-test</phase>
+                                <goals>
+                                    <goal>copy</goal>
+                                </goals>
+                                <configuration>
+                                    <artifactItems>
+                                        <artifactItem>
+                                            <groupId>org.igniterealtime.openfire.plugins</groupId>
+                                            <artifactId>monitoring</artifactId>
+                                            <version>${monitoring-plugin.version}</version>
+                                            <classifier>openfire-plugin-assembly</classifier>
+                                            <type>jar</type>
+                                            <destFileName>monitoring.jar</destFileName>
+                                        </artifactItem>
+                                    </artifactItems>
+                                    <outputDirectory>${openfire.it.fmuc.plugin-directory}</outputDirectory>
+                                </configuration>
+                            </execution>
+                        </executions>
+                    </plugin>
                     <plugin>
                         <groupId>org.apache.maven.plugins</groupId>
                         <artifactId>maven-failsafe-plugin</artifactId>
@@ -271,6 +310,7 @@
                                     <systemPropertyVariables>
                                         <openfire.it.s2s-authentication>dialback</openfire.it.s2s-authentication>
                                         <openfire.it.fmuc>true</openfire.it.fmuc>
+                                        <openfire.it.fmuc.plugin-directory>${openfire.it.fmuc.plugin-directory}</openfire.it.fmuc.plugin-directory>
                                         <openfire.it.log-directory>${project.build.directory}/failsafe-reports/fmuc</openfire.it.log-directory>
                                     </systemPropertyVariables>
                                     <reportsDirectory>${project.build.directory}/failsafe-reports/fmuc</reportsDirectory>

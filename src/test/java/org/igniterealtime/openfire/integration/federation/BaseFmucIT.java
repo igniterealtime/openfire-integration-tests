@@ -133,20 +133,7 @@ public abstract class BaseFmucIT extends BaseFederationIT {
      */
     protected Occupant join(int port, String domain, String user, String password, String room, String nickname,
                             Consumer<MucEnterConfiguration.Builder> enter) throws Exception {
-        final XMPPTCPConnectionConfiguration config = XMPPTCPConnectionConfiguration.builder()
-                .setHost("localhost")
-                .setPort(port)
-                .setXmppDomain(domain)
-                .setUsernameAndPassword(user, password)
-                .setSecurityMode(XMPPTCPConnectionConfiguration.SecurityMode.disabled)
-                .setConnectTimeout(5000)
-                .build();
-        final AbstractXMPPConnection connection = new XMPPTCPConnection(config);
-        connections.add(connection);
-        // A join in a federated room can wait for the other server.
-        connection.setReplyTimeout(30_000);
-        connection.connect();
-        connection.login();
+        final AbstractXMPPConnection connection = connect(port, domain, user, password);
 
         final EntityBareJid roomJid = JidCreate.entityBareFrom(room);
         final MultiUserChat muc = MultiUserChatManager.getInstanceFor(connection).getMultiUserChat(roomJid);
@@ -169,6 +156,27 @@ public abstract class BaseFmucIT extends BaseFederationIT {
         muc.join(builder.build());
         logger.info("{}@{} joined {} as {}.", user, domain, room, nickname);
         return occupant;
+    }
+
+    /**
+     * Connects a user to a server and logs in, without joining a room. The connection is closed after the test.
+     */
+    protected AbstractXMPPConnection connect(int port, String domain, String user, String password) throws Exception {
+        final XMPPTCPConnectionConfiguration config = XMPPTCPConnectionConfiguration.builder()
+                .setHost("localhost")
+                .setPort(port)
+                .setXmppDomain(domain)
+                .setUsernameAndPassword(user, password)
+                .setSecurityMode(XMPPTCPConnectionConfiguration.SecurityMode.disabled)
+                .setConnectTimeout(5000)
+                .build();
+        final AbstractXMPPConnection connection = new XMPPTCPConnection(config);
+        connections.add(connection);
+        // A join in a federated room can wait for the other server.
+        connection.setReplyTimeout(30_000);
+        connection.connect();
+        connection.login();
+        return connection;
     }
 
     /**

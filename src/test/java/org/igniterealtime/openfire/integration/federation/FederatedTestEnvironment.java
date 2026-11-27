@@ -14,7 +14,9 @@ import java.nio.file.StandardCopyOption;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
+import java.util.List;
 import java.util.Map;
+import java.util.stream.Stream;
 
 /**
  * Manages the test environment for federated XMPP integration tests.
@@ -45,7 +47,8 @@ import java.util.Map;
  *
  * When the system property {@value #FMUC_PROPERTY} is {@code true}, both servers have FMUC (XEP-0289, federated MUC)
  * enabled, and room {@code muc2} on the first server is federated with room {@code muc4} on the second. Rooms
- * {@code muc1} and {@code muc3} are not federated.
+ * {@code muc1} and {@code muc3} are not federated. The plugins in the directory that
+ * {@value #FMUC_PLUGIN_DIRECTORY_PROPERTY} names are then installed on both servers.
  */
 public class FederatedTestEnvironment {
     private static final Logger logger = LoggerFactory.getLogger(FederatedTestEnvironment.class);
@@ -83,6 +86,21 @@ public class FederatedTestEnvironment {
     // servers: each of its room updates matches a room on one server only.
     private static final String FMUC_OVERLAY = "fmuc.sql";
     private static final String FMUC_OVERLAY_TARGET = "zz-fmuc.sql";
+
+    /**
+     * The system property that names a directory of Openfire plugins (jar files) to install on both servers when
+     * {@value #FMUC_PROPERTY} is {@code true}. The Maven profile {@code fmuc} sets it to a directory to which it copies
+     * the Monitoring plugin, which provides Message Archive Management (XEP-0313) on MUC rooms.
+     */
+    public static final String FMUC_PLUGIN_DIRECTORY_PROPERTY = "openfire.it.fmuc.plugin-directory";
+
+    // Where a plugin is installed in an Openfire container (the image links Openfire's plugin directory to it), and the
+    // Openfire log in which the server reports having loaded it.
+    private static final String CONTAINER_PLUGIN_DIRECTORY = "/var/lib/openfire/plugins/";
+    private static final String CONTAINER_LOG = "/var/log/openfire/openfire.log";
+
+    // Time for both servers to find and load the installed plugins. Openfire looks for new plugins every 20 seconds.
+    private static final Duration PLUGIN_LOAD_WAIT = Duration.ofMinutes(2);
 
     // The rooms that the FMUC overlay federates, and the unfederated rooms, on the conference service of each server.
     public static final String FEDERATED_ROOM_1 = "muc2@conference." + FederatedTestEnvironment.XMPP1_DOMAIN;
@@ -180,6 +198,9 @@ public class FederatedTestEnvironment {
                     logger.error("Error during environment cleanup", e);
                 }
             }));
+            if (isFmuc()) {
+                installFmucPlugins();
+            }
         }
     }
 
@@ -291,6 +312,52 @@ public class FederatedTestEnvironment {
                 + "INSERT INTO ofProperty (name, propValue)\n"
                 + "VALUES ('dnsutil.dnsOverride', '" + override + "')\n"
                 + "    ON CONFLICT (name) DO UPDATE SET propValue = '" + override + "';\n";
+    }
+
+    /**
+     * Installs the plugins in the directory that {@value #FMUC_PLUGIN_DIRECTORY_PROPERTY} names on both running servers,
+     * and waits until each server's log reports that it has loaded each of them.
+     *
+     * The plugins are copied into the containers, rather than into the plugin directory of the federated environment,
+     * so that the openfire-docker-compose submodule is left as it is. Openfire finds a new plugin in its plugin
+     * directory while it runs, and loads it. Does nothing when the property is not set.
+     *
+     * @throws IOException if the directory cannot be read, or a docker command cannot be run
+     * @throws InterruptedException if the thread is interrupted while waiting
+     * @throws IllegalStateException if a server does not load a plugin in time
+     */
+    private static void installFmucPlugins() throws IOException, InterruptedException {
+        final String directory = System.getProperty(FMUC_PLUGIN_DIRECTORY_PROPERTY);
+        if (directory == null || directory.isBlank()) {
+            return;
+        }
+        final List<Path> plugins;
+        try (Stream<Path> files = Files.list(Path.of(directory))) {
+            plugins = files.filter(file -> file.getFileName().toString().endsWith(".jar")).sorted().toList();
+        }
+        for (final Path plugin : plugins) {
+            for (final String service : SERVICES.values()) {
+                logger.info("Installing plugin {} on {}...", plugin.getFileName(), service);
+                docker(true, "cp", plugin.toAbsolutePath().toString(), container(service) + ":" + CONTAINER_PLUGIN_DIRECTORY + plugin.getFileName());
+            }
+        }
+        final Instant deadline = Instant.now().plus(PLUGIN_LOAD_WAIT);
+        for (final Path plugin : plugins) {
+            final String name = plugin.getFileName().toString().replaceFirst("\\.jar$", "");
+            for (final String service : SERVICES.values()) {
+                System.out.print("Waiting for " + service + " to load plugin " + name + "...");
+                // The server logs "Successfully loaded plugin 'name'." or "Successfully loaded plugin 'name-version'."
+                final String loaded = "Successfully loaded plugin '" + name;
+                while (!docker(false, "exec", container(service), "grep", "-c", loaded, CONTAINER_LOG).matches("[1-9][0-9]*")) {
+                    if (Instant.now().isAfter(deadline)) {
+                        throw new IllegalStateException("Timed out waiting for " + service + " to load plugin " + name);
+                    }
+                    Thread.sleep(1_000);
+                    System.out.print(".");
+                }
+                System.out.println(" loaded.");
+            }
+        }
     }
 
     /**
