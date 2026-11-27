@@ -109,6 +109,16 @@ repository to `target/fmuc-plugins`, and `FederatedTestEnvironment` copies it in
 the server's log reports that it has loaded it. Openfire looks for new plugins every 20 seconds, so this adds up to half
 a minute to the start of the run. The plugin is not installed in the default run.
 
+`FmucForgedSenderIT` tests what a room on another FMUC node can make a federated room show when it lies (a message
+under another occupant's name, a role or affiliation it claims for its own occupants, an author who is not in the
+room). That room is a fake FMUC node (`FakeFmucNode`): an external component
+([XEP-0114](https://xmpp.org/extensions/xep-0114.html)) connected to the second server as
+`fmuc-peer.xmpp2.localhost.example`, which sends raw FMUC stanzas that reach `muc2` over the ordinary server-to-server
+connection. For it, the FMUC run makes the second server accept external components (an SQL overlay written for that
+server only, with the secret `fmuc-peer-secret`), points the first server's DNS override for that domain at the relay,
+and has the relay forward a port on the host to the second server's component port (5275), which the federated
+environment does not publish. The methods that break the link between the servers leave that forwarding alone.
+
 FMUC is an experimental feature of Openfire, and some of these tests reproduce defects that are not yet fixed, so they
 fail by design. They are therefore not part of the default `./mvnw verify`, which Openfire's CI runs.
 

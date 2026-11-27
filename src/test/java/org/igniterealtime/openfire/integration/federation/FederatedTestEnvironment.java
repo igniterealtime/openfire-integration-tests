@@ -8,6 +8,7 @@ import org.slf4j.LoggerFactory;
 
 import java.io.File;
 import java.io.IOException;
+import java.net.InetSocketAddress;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
@@ -121,6 +122,30 @@ public class FederatedTestEnvironment {
 
     // The start of the domain of each server's conference service.
     private static final String CONFERENCE_SUBDOMAIN = "conference.";
+
+    /**
+     * The domain of the external component (XEP-0114) that the FMUC tests connect to the second server, to act as a room
+     * on another FMUC node ({@link FakeFmucNode}). When {@value #FMUC_PROPERTY} is {@code true}, the second server
+     * accepts external components with the secret {@link #FMUC_PEER_COMPONENT_SECRET}, and the first server reaches this
+     * domain through the relay, as it reaches the second server's conference service.
+     */
+    public static final String FMUC_PEER_COMPONENT_DOMAIN = "fmuc-peer." + FederatedTestEnvironment.XMPP2_DOMAIN;
+
+    /**
+     * The secret with which the external component of {@link #FMUC_PEER_COMPONENT_DOMAIN} authenticates (XEP-0114
+     * handshake) to the second server.
+     */
+    public static final String FMUC_PEER_COMPONENT_SECRET = "fmuc-peer-secret";
+
+    // The SQL, written for the second server only, that enables external components with that secret.
+    private static final String COMPONENT_OVERLAY_TARGET = "zz-fmuc-peer-component.sql";
+
+    // The port on which Openfire accepts external components (XEP-0114), inside the container. The federated environment
+    // does not publish it, so the relay forwards a port on the host to it (see startRelay), with a proxy of its own that
+    // the methods that break the link between the servers leave alone.
+    private static final int COMPONENT_PORT = 5275;
+    private static final String COMPONENT_PROXY = "fmuc-peer-component";
+    private static InetSocketAddress componentAddress;
 
     // The rooms that the FMUC overlay federates, and the unfederated rooms, on the conference service of each server.
     public static final String FEDERATED_ROOM_1 = "muc2@" + CONFERENCE_SUBDOMAIN + FederatedTestEnvironment.XMPP1_DOMAIN;
@@ -346,6 +371,12 @@ public class FederatedTestEnvironment {
             } else {
                 Files.deleteIfExists(fmucTarget);
             }
+            final Path componentTarget = Path.of("openfire-docker-compose/federation/sql/" + i + "/" + COMPONENT_OVERLAY_TARGET);
+            if (isFmuc() && i == 2) {
+                Files.writeString(componentTarget, componentOverlay());
+            } else {
+                Files.deleteIfExists(componentTarget);
+            }
         }
     }
 
@@ -359,11 +390,45 @@ public class FederatedTestEnvironment {
      */
     private static String relayOverride(final String domain) {
         final String target = RELAY_HOST + ":" + RELAY_PORTS.get(domain);
-        final String override = "{" + domain + "," + target + "},{" + CONFERENCE_SUBDOMAIN + domain + "," + target + "}";
+        String override = "{" + domain + "," + target + "},{" + CONFERENCE_SUBDOMAIN + domain + "," + target + "}";
+        if (isFmuc() && XMPP2_DOMAIN.equals(domain)) {
+            // The external component that acts as a room on another FMUC node is a domain of the second server's too.
+            override += ",{" + FMUC_PEER_COMPONENT_DOMAIN + "," + target + "}";
+        }
         return "\n-- Added by FederatedTestEnvironment: this server reaches " + domain + " through the relay.\n"
                 + "INSERT INTO ofProperty (name, propValue)\n"
                 + "VALUES ('dnsutil.dnsOverride', '" + override + "')\n"
                 + "    ON CONFLICT (name) DO UPDATE SET propValue = '" + override + "';\n";
+    }
+
+    /**
+     * The SQL that makes the second server accept external components (XEP-0114) on its component port, with
+     * {@link #FMUC_PEER_COMPONENT_SECRET} as the secret of any component that has no secret of its own. Openfire's default
+     * permission policy for components ("blacklist", with nothing blocked) then lets any subdomain connect.
+     */
+    private static String componentOverlay() {
+        return "-- Added by FederatedTestEnvironment: external components, for the FMUC tests' fake FMUC node ("
+                + FMUC_PEER_COMPONENT_DOMAIN + ").\n"
+                + "INSERT INTO ofProperty (name, propValue)\n"
+                + "VALUES ('xmpp.component.socket.active', 'true')\n"
+                + "    ON CONFLICT (name) DO UPDATE SET propValue = 'true';\n"
+                + "INSERT INTO ofProperty (name, propValue)\n"
+                + "VALUES ('xmpp.component.defaultSecret', '" + FMUC_PEER_COMPONENT_SECRET + "')\n"
+                + "    ON CONFLICT (name) DO UPDATE SET propValue = '" + FMUC_PEER_COMPONENT_SECRET + "';\n";
+    }
+
+    /**
+     * Where the test can connect an external component (XEP-0114) to the second server: a port on the host that the
+     * relay forwards to the second server's component port. Only when {@value #FMUC_PROPERTY} is {@code true}.
+     *
+     * @return the host and port to connect to
+     * @throws IllegalStateException if the environment does not forward a port to the component port
+     */
+    public static InetSocketAddress fmucPeerComponentAddress() {
+        if (componentAddress == null) {
+            throw new IllegalStateException("The environment forwards no port to the component port of the second server; it does so only when " + FMUC_PROPERTY + " is true.");
+        }
+        return componentAddress;
     }
 
     /**
@@ -427,8 +492,13 @@ public class FederatedTestEnvironment {
         // first, should it be on more than one).
         final String network = docker(true, "inspect", "--format",
                 "{{range $name, $settings := .NetworkSettings.Networks}}{{$name}} {{end}}", container("xmpp1")).split(" ")[0];
-        docker(true, "run", "-d", "--name", RELAY_CONTAINER, "--network", network, "--network-alias", RELAY_HOST,
-                "-p", "127.0.0.1::" + RELAY_API_PORT, RELAY_IMAGE);
+        final List<String> run = new ArrayList<>(List.of("run", "-d", "--name", RELAY_CONTAINER, "--network", network,
+                "--network-alias", RELAY_HOST, "-p", "127.0.0.1::" + RELAY_API_PORT));
+        if (isFmuc()) {
+            run.addAll(List.of("-p", "127.0.0.1::" + COMPONENT_PORT));
+        }
+        run.add(RELAY_IMAGE);
+        docker(true, run.toArray(new String[0]));
         final String api = docker(true, "port", RELAY_CONTAINER, RELAY_API_PORT + "/tcp").lines().findFirst().orElseThrow();
         relay = new ToxiproxyClient(api.substring(0, api.lastIndexOf(':')), Integer.parseInt(api.substring(api.lastIndexOf(':') + 1)));
         final Instant deadline = Instant.now().plus(Duration.ofSeconds(30));
@@ -445,6 +515,13 @@ public class FederatedTestEnvironment {
         }
         for (final Map.Entry<String, Integer> entry : RELAY_PORTS.entrySet()) {
             relay.createProxy(entry.getKey(), "0.0.0.0:" + entry.getValue(), SERVICES.get(entry.getKey()) + ":" + SERVER_PORT);
+        }
+        if (isFmuc()) {
+            // A port on the host for the fake FMUC node to connect to the second server as an external component.
+            relay.createProxy(COMPONENT_PROXY, "0.0.0.0:" + COMPONENT_PORT, SERVICES.get(XMPP2_DOMAIN) + ":" + COMPONENT_PORT);
+            final String published = docker(true, "port", RELAY_CONTAINER, COMPONENT_PORT + "/tcp").lines().findFirst().orElseThrow();
+            componentAddress = new InetSocketAddress(published.substring(0, published.lastIndexOf(':')),
+                    Integer.parseInt(published.substring(published.lastIndexOf(':') + 1)));
         }
     }
 
@@ -520,7 +597,7 @@ public class FederatedTestEnvironment {
      * @throws IOException if the relay cannot be configured
      */
     public static void breakRelayedConnections() throws IOException {
-        for (final Proxy proxy : relay.getProxies()) {
+        for (final Proxy proxy : serverToServerProxies()) {
             proxy.disable();
             for (final var toxic : proxy.toxics().getAll()) {
                 toxic.remove();
@@ -539,7 +616,7 @@ public class FederatedTestEnvironment {
      * @throws IOException if the relay cannot be configured
      */
     public static void cutRelay() throws IOException {
-        for (final Proxy proxy : relay.getProxies()) {
+        for (final Proxy proxy : serverToServerProxies()) {
             proxy.disable();
         }
     }
@@ -551,7 +628,7 @@ public class FederatedTestEnvironment {
      * @throws IOException if the relay cannot be configured
      */
     public static void restoreRelay() throws IOException {
-        for (final Proxy proxy : relay.getProxies()) {
+        for (final Proxy proxy : serverToServerProxies()) {
             for (final var toxic : proxy.toxics().getAll()) {
                 toxic.remove();
             }
@@ -570,7 +647,23 @@ public class FederatedTestEnvironment {
         return proxies;
     }
 
+    /**
+     * The lines of a running server's Openfire log that contain a text, as they stand now, so that a test can report
+     * what the server logged while it ran (by comparing with the lines found before).
+     *
+     * @param domain the domain of the server
+     * @param text   the text to look for (not a pattern)
+     * @return the matching lines, in order, each prefixed with its line number and a colon
+     * @throws IOException if the docker command cannot be run
+     * @throws InterruptedException if the thread is interrupted while waiting for the command
+     */
+    public static List<String> serverLogLinesContaining(final String domain, final String text) throws IOException, InterruptedException {
+        final String output = docker(false, "exec", container(SERVICES.get(domain)), "grep", "-n", "-F", "--", text, CONTAINER_LOG);
+        return output.isEmpty() ? List.of() : output.lines().toList();
+    }
+
     private static void removeRelay() throws IOException, InterruptedException {
+        componentAddress = null;
         if (isRelay()) {
             docker(false, "rm", "-f", RELAY_CONTAINER);
         }
@@ -820,6 +913,7 @@ public class FederatedTestEnvironment {
             Files.deleteIfExists(Path.of("openfire-docker-compose/federation/sql/" + i + "/" + STREAM_MANAGEMENT_OVERLAY_TARGET));
             Files.deleteIfExists(Path.of("openfire-docker-compose/federation/sql/" + i + "/" + RELAY_OVERLAY_TARGET));
             Files.deleteIfExists(Path.of("openfire-docker-compose/federation/sql/" + i + "/" + FMUC_OVERLAY_TARGET));
+            Files.deleteIfExists(Path.of("openfire-docker-compose/federation/sql/" + i + "/" + COMPONENT_OVERLAY_TARGET));
         }
     }
 
