@@ -1,29 +1,11 @@
 package org.igniterealtime.openfire.integration.federation;
 
-import org.jivesoftware.smack.AbstractXMPPConnection;
 import org.jivesoftware.smack.packet.Message;
-import org.jivesoftware.smack.tcp.XMPPTCPConnection;
-import org.jivesoftware.smack.tcp.XMPPTCPConnectionConfiguration;
-import org.jivesoftware.smackx.muc.MultiUserChat;
-import org.jivesoftware.smackx.muc.MultiUserChatManager;
-import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
-import org.junit.jupiter.api.Assumptions;
-import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
-import org.jxmpp.jid.impl.JidCreate;
-import org.jxmpp.jid.parts.Resourcepart;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
-import java.time.Duration;
-import java.time.Instant;
-import java.util.ArrayList;
-import java.util.Collections;
-import java.util.List;
 import java.util.Optional;
-import java.util.UUID;
 
 import static org.igniterealtime.openfire.integration.federation.FederatedTestEnvironment.*;
 
@@ -32,55 +14,13 @@ import static org.igniterealtime.openfire.integration.federation.FederatedTestEn
  * server is seen by the occupants of the room that it is federated with on the other server, and a message sent in a
  * room that is not federated stays on its own server.
  *
- * Room muc2 on the first server is federated with room muc4 on the second ({@value FederatedTestEnvironment#FMUC_PROPERTY}
- * enables this). Federation between the rooms starts only when the first occupant joins, so before a message is
- * asserted on, each test waits until a message crosses between the rooms: it sends a probe message until one arrives.
- * Each run of a test sends messages with bodies of its own, so that a message from an earlier test or run, or from the
- * history of the room, cannot satisfy an assertion.
+ * Before a message is asserted on, each test waits until a message crosses between the rooms, as federation between
+ * them starts only when the first occupant joins ({@link BaseFmucIT} describes the rooms and how tests keep apart).
  *
  * The tests assert what an occupant sees, not the FMUC elements that the servers exchange.
- *
- * Runs only when {@value FederatedTestEnvironment#FMUC_PROPERTY} is {@code true}, in the Failsafe execution of the
- * Maven profile {@code fmuc}.
  */
 @Tag("fmuc")
-public class FmucMessagingIT extends BaseFederationIT {
-    private static final Logger logger = LoggerFactory.getLogger(FmucMessagingIT.class);
-
-    // Time for federation between the rooms to be set up, after the occupants have joined.
-    private static final Duration FEDERATION_TIMEOUT = Duration.ofSeconds(60);
-
-    // Time between probe messages while waiting for federation to be set up.
-    private static final Duration PROBE_INTERVAL = Duration.ofSeconds(2);
-
-    // Time for a message to cross between federated rooms once federation is set up.
-    private static final Duration DELIVERY_TIMEOUT = Duration.ofSeconds(30);
-
-    // How long an occupant of an unfederated room is watched for a message that must not arrive. A message between
-    // federated rooms arrives within a second or two in this environment.
-    private static final Duration ABSENCE_WINDOW = Duration.ofSeconds(10);
-
-    private final List<AbstractXMPPConnection> connections = new ArrayList<>();
-
-    // The start of the body of each message that this run of a test sends.
-    private String prefix;
-
-    @BeforeEach
-    void requireFmuc() {
-        Assumptions.assumeTrue(isFmuc(), "FMUC is not enabled for this run");
-        prefix = "fmuc-" + UUID.randomUUID() + "-";
-    }
-
-    @AfterEach
-    void disconnect() {
-        for (final AbstractXMPPConnection connection : connections) {
-            if (connection.isConnected()) {
-                connection.disconnect();
-            }
-        }
-        connections.clear();
-    }
-
+public class FmucMessagingIT extends BaseFmucIT {
     /**
      * A message that a user of the first server sends in muc2 is seen by a user of the second server in muc4.
      */
@@ -138,87 +78,5 @@ public class FmucMessagingIT extends BaseFederationIT {
                 "The message was not seen as a message of the recipient's room.");
         Assertions.assertEquals(sender.nickname, received.get().getFrom().getResourceOrEmpty().toString(),
                 "The message was not seen as sent by the sender's nickname.");
-    }
-
-    /**
-     * Sends probe messages from the sender's room until one is seen in the recipient's room, as federation between the
-     * rooms starts only when an occupant joins.
-     */
-    private void awaitFederation(Occupant sender, Occupant recipient) throws Exception {
-        final Instant deadline = Instant.now().plus(FEDERATION_TIMEOUT);
-        int probes = 0;
-        while (Instant.now().isBefore(deadline)) {
-            final String probe = prefix + "probe-" + (++probes);
-            sender.room.sendMessage(probe);
-            if (recipient.awaitBody(probe, PROBE_INTERVAL).isPresent()) {
-                logger.info("Federation from {} to {} carried probe {} of {}.", sender.room.getRoom(), recipient.room.getRoom(), probes, probes);
-                return;
-            }
-        }
-        Assertions.fail("No message sent in " + sender.room.getRoom() + " was seen in " + recipient.room.getRoom()
-                + " within " + FEDERATION_TIMEOUT.toSeconds() + " seconds of both occupants joining (" + probes + " probes sent).");
-    }
-
-    /**
-     * Connects a user to a server and joins a room as that user, with the username as nickname, asking for no history.
-     */
-    private Occupant join(int port, String domain, String user, String room) throws Exception {
-        final XMPPTCPConnectionConfiguration config = XMPPTCPConnectionConfiguration.builder()
-                .setHost("localhost")
-                .setPort(port)
-                .setXmppDomain(domain)
-                .setUsernameAndPassword(user, PASSWORD)
-                .setSecurityMode(XMPPTCPConnectionConfiguration.SecurityMode.disabled)
-                .setConnectTimeout(5000)
-                .build();
-        final AbstractXMPPConnection connection = new XMPPTCPConnection(config);
-        connections.add(connection);
-        // A join in a federated room can wait for the other server.
-        connection.setReplyTimeout(30_000);
-        connection.connect();
-        connection.login();
-
-        final MultiUserChat muc = MultiUserChatManager.getInstanceFor(connection).getMultiUserChat(JidCreate.entityBareFrom(room));
-        final Occupant occupant = new Occupant(muc, user);
-        muc.addMessageListener(occupant.received::add);
-        muc.join(muc.getEnterConfigurationBuilder(Resourcepart.from(user)).requestNoHistory().build());
-        logger.info("{}@{} joined {}.", user, domain, room);
-        return occupant;
-    }
-
-    /**
-     * A user in a room, and the messages of the room that the user has seen since joining.
-     */
-    private static final class Occupant {
-        final MultiUserChat room;
-        final String nickname;
-        final List<Message> received = Collections.synchronizedList(new ArrayList<>());
-
-        Occupant(MultiUserChat room, String nickname) {
-            this.room = room;
-            this.nickname = nickname;
-        }
-
-        /**
-         * Waits until a message with the given body has been seen, or the timeout passes.
-         *
-         * @return the message, or empty if it was not seen in time
-         */
-        Optional<Message> awaitBody(String body, Duration timeout) throws InterruptedException {
-            final Instant deadline = Instant.now().plus(timeout);
-            while (true) {
-                synchronized (received) {
-                    for (final Message message : received) {
-                        if (body.equals(message.getBody())) {
-                            return Optional.of(message);
-                        }
-                    }
-                }
-                if (!Instant.now().isBefore(deadline)) {
-                    return Optional.empty();
-                }
-                Thread.sleep(100);
-            }
-        }
     }
 }
