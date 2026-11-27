@@ -20,10 +20,6 @@
         <!-- Openfire Version -->
         <openfire.version>latest</openfire.version>
 
-        <!-- Whether to skip the dialback, sasl-external and stream-management executions. The fmuc profile sets this, so
-             that it runs only the FMUC tests. -->
-        <openfire.it.skip-default-executions>false</openfire.it.skip-default-executions>
-
         <!-- Dependency Versions -->
         <junit.version>5.9.2</junit.version>
         <testcontainers.version>1.18.3</testcontainers.version>
@@ -172,7 +168,6 @@
                             <goal>verify</goal>
                         </goals>
                         <configuration>
-                            <skipITs>${openfire.it.skip-default-executions}</skipITs>
                             <excludedGroups>stream-management,fmuc</excludedGroups>
                             <systemPropertyVariables>
                                 <openfire.it.s2s-authentication>dialback</openfire.it.s2s-authentication>
@@ -191,7 +186,6 @@
                             <goal>verify</goal>
                         </goals>
                         <configuration>
-                            <skipITs>${openfire.it.skip-default-executions}</skipITs>
                             <groups>federation</groups>
                             <excludedGroups>stream-management,fmuc</excludedGroups>
                             <systemPropertyVariables>
@@ -211,7 +205,6 @@
                             <goal>verify</goal>
                         </goals>
                         <configuration>
-                            <skipITs>${openfire.it.skip-default-executions}</skipITs>
                             <groups>federation</groups>
                             <excludedGroups>fmuc</excludedGroups>
                             <systemPropertyVariables>
@@ -258,7 +251,10 @@
         <profile>
             <id>fmuc</id>
             <properties>
-                <openfire.it.skip-default-executions>true</openfire.it.skip-default-executions>
+                <!-- Whether the servers use Stream Management on their server-to-server connections, and the directory
+                     of target/failsafe-reports to which the run writes; the profile fmuc-stream-management changes both. -->
+                <openfire.it.fmuc.stream-management>false</openfire.it.fmuc.stream-management>
+                <openfire.it.fmuc.reports>fmuc</openfire.it.fmuc.reports>
                 <!-- The Monitoring plugin, installed on both servers for Message Archive Management (XEP-0313) on the
                      rooms. 2.8.0 requires Openfire 5.1.0 or later. -->
                 <monitoring-plugin.version>2.8.0</monitoring-plugin.version>
@@ -299,6 +295,26 @@
                         <groupId>org.apache.maven.plugins</groupId>
                         <artifactId>maven-failsafe-plugin</artifactId>
                         <executions>
+                            <!-- The default executions are skipped, so that the profile runs only the FMUC tests. These
+                                 merge, by id, with the executions of the default build. -->
+                            <execution>
+                                <id>dialback</id>
+                                <configuration>
+                                    <skipITs>true</skipITs>
+                                </configuration>
+                            </execution>
+                            <execution>
+                                <id>sasl-external</id>
+                                <configuration>
+                                    <skipITs>true</skipITs>
+                                </configuration>
+                            </execution>
+                            <execution>
+                                <id>stream-management</id>
+                                <configuration>
+                                    <skipITs>true</skipITs>
+                                </configuration>
+                            </execution>
                             <execution>
                                 <id>fmuc</id>
                                 <goals>
@@ -309,22 +325,33 @@
                                     <groups>fmuc</groups>
                                     <systemPropertyVariables>
                                         <openfire.it.s2s-authentication>dialback</openfire.it.s2s-authentication>
-                                        <!-- The servers reach each other through the relay, so that FmucResilienceIT can
-                                             take the link between them down; without Stream Management, as Openfire is
-                                             by default. -->
+                                        <!-- The servers reach each other through the relay, so that the FMUC tests can
+                                             take the link between them down. Without Stream Management, as Openfire is
+                                             by default, unless the profile fmuc-stream-management is active too. -->
                                         <openfire.it.s2s-relay>true</openfire.it.s2s-relay>
+                                        <openfire.it.stream-management>${openfire.it.fmuc.stream-management}</openfire.it.stream-management>
                                         <openfire.it.fmuc>true</openfire.it.fmuc>
                                         <openfire.it.fmuc.plugin-directory>${openfire.it.fmuc.plugin-directory}</openfire.it.fmuc.plugin-directory>
-                                        <openfire.it.log-directory>${project.build.directory}/failsafe-reports/fmuc</openfire.it.log-directory>
+                                        <openfire.it.log-directory>${project.build.directory}/failsafe-reports/${openfire.it.fmuc.reports}</openfire.it.log-directory>
                                     </systemPropertyVariables>
-                                    <reportsDirectory>${project.build.directory}/failsafe-reports/fmuc</reportsDirectory>
-                                    <summaryFile>${project.build.directory}/failsafe-reports/fmuc/failsafe-summary.xml</summaryFile>
+                                    <reportsDirectory>${project.build.directory}/failsafe-reports/${openfire.it.fmuc.reports}</reportsDirectory>
+                                    <summaryFile>${project.build.directory}/failsafe-reports/${openfire.it.fmuc.reports}/failsafe-summary.xml</summaryFile>
                                 </configuration>
                             </execution>
                         </executions>
                     </plugin>
                 </plugins>
             </build>
+        </profile>
+        <!-- The FMUC tests with Stream Management (XEP-0198) and resumption on the server-to-server connections:
+             ./mvnw verify -Pfmuc,fmuc-stream-management. Used together with the profile fmuc, whose execution it
+             configures; it writes its reports and logs to a directory of its own. -->
+        <profile>
+            <id>fmuc-stream-management</id>
+            <properties>
+                <openfire.it.fmuc.stream-management>true</openfire.it.fmuc.stream-management>
+                <openfire.it.fmuc.reports>fmuc-stream-management</openfire.it.fmuc.reports>
+            </properties>
         </profile>
     </profiles>
 
