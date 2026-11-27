@@ -6,6 +6,7 @@ import org.jivesoftware.smack.filter.FromMatchesFilter;
 import org.jivesoftware.smack.filter.StanzaTypeFilter;
 import org.jivesoftware.smack.packet.Message;
 import org.jivesoftware.smack.packet.Presence;
+import org.jivesoftware.smack.packet.Stanza;
 import org.jivesoftware.smack.tcp.XMPPTCPConnection;
 import org.jivesoftware.smack.tcp.XMPPTCPConnectionConfiguration;
 import org.jivesoftware.smackx.muc.MucEnterConfiguration;
@@ -14,6 +15,7 @@ import org.jivesoftware.smackx.muc.MultiUserChatManager;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Assumptions;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.jxmpp.jid.EntityBareJid;
 import org.jxmpp.jid.EntityFullJid;
@@ -26,8 +28,11 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
@@ -45,10 +50,18 @@ import static org.igniterealtime.openfire.integration.federation.FederatedTestEn
  * enables this). Federation between the rooms starts only when the first occupant joins muc2, so a test that needs
  * federation to be in place waits until a message crosses between the rooms ({@link #awaitFederation}).
  *
+ * Before the first test of each class, FMUC is switched on for both servers, muc3 is set back to not federated, and
+ * federation of muc2 and muc4 is switched off and on again in the admin console ({@link #resetFederation()}), which
+ * clears what each server remembers of earlier federation; the rooms' lists of the rooms that may join them are then
+ * checked in the database ({@link #requireInboundNodes()}). No class therefore depends on the state that the class
+ * before it left.
+ *
  * The rooms, their subject and their history persist from one test to the next within a run, so each run of a test
  * uses text of its own ({@link #prefix}) for message bodies, status texts and subjects, so that something left by an
  * earlier test, or by the history of a room, cannot satisfy an assertion. After each test, every user leaves the rooms
- * that they joined before disconnecting, so that each test starts with no occupants in the federated rooms.
+ * that they joined before disconnecting, so that each test starts with no occupants in the federated rooms (a class
+ * that performs one scenario for several tests keeps its users until the end of the class instead,
+ * {@link #keepUsersBetweenTests()}).
  *
  * Tests skip themselves unless {@value FederatedTestEnvironment#FMUC_PROPERTY} is {@code true}, which the Failsafe
  * execution of the Maven profile {@code fmuc} sets.
@@ -65,17 +78,39 @@ public abstract class BaseFmucIT extends BaseFederationIT {
     // Time for a stanza to cross between federated rooms once federation is set up.
     protected static final Duration DELIVERY_TIMEOUT = Duration.ofSeconds(30);
 
-    // How long an occupant is watched for something that must not arrive. A message between federated rooms arrives
-    // within a second or two in this environment.
+    // How long, from the moment it was sent, a user is watched for something that must not arrive. A message between
+    // federated rooms arrives within a second or two in this environment, also over two server-to-server hops.
     protected static final Duration ABSENCE_WINDOW = Duration.ofSeconds(10);
 
     // Time for the servers to process the leaves at the end of a test (and for the joined room to tell the joining room
     // that it has left the federation, when no occupants are left), before the next test joins.
     private static final Duration SETTLE_AFTER_LEAVING = Duration.ofSeconds(2);
 
+    // Time for a line to appear in a server's log once what it records has happened.
+    protected static final Duration SERVER_LOG_TIMEOUT = Duration.ofSeconds(10);
+
+    // How often an await checks its condition. Fine enough not to add noticeably to the time a stanza takes, coarse
+    // enough not to load the test machine.
+    private static final Duration POLL_INTERVAL = Duration.ofMillis(100);
+
     // The administrator of each server, who owns the rooms of that server in the seed data (and so is a moderator in them).
     protected static final String ADMIN = "admin";
     protected static final String ADMIN_PASSWORD = "admin";
+
+    // The system property that switches FMUC on and off for a whole server.
+    protected static final String FMUC_ENABLED_PROPERTY = "xmpp.muc.room.fmuc.enabled";
+
+    // The admin console of each server.
+    protected static final AdminConsole CONSOLE_1 = new AdminConsole(XMPP1_ADMIN_CONSOLE_PORT);
+    protected static final AdminConsole CONSOLE_2 = new AdminConsole(XMPP2_ADMIN_CONSOLE_PORT);
+
+    // What the Federation page of a room shows when the room has no federation in progress or established.
+    protected static final String NO_ONGOING_FEDERATION = "there is no ongoing federation";
+
+    // The rooms that may join each federated room, as fmuc.sql stores them (fmucInboundNodes), by server and room name.
+    private static final Map<String, Map<String, String>> EXPECTED_INBOUND_NODES = Map.of(
+            XMPP1_DOMAIN, Map.of("muc2", FMUC_PERMITTED_PEER_ROOM),
+            XMPP2_DOMAIN, Map.of("muc4", FEDERATED_ROOM_1));
 
     private final List<AbstractXMPPConnection> connections = new ArrayList<>();
     private final List<Occupant> occupants = new ArrayList<>();
@@ -85,18 +120,96 @@ public abstract class BaseFmucIT extends BaseFederationIT {
      */
     protected String prefix;
 
+    /**
+     * Resets FMUC on both servers before the first test of a class, and checks the lists of rooms that may join the
+     * federated rooms, so that the class does not depend on what the class before it left.
+     */
+    @BeforeAll
+    static void resetFederationBeforeClass() throws Exception {
+        if (!isFmuc()) {
+            return;
+        }
+        for (final AdminConsole console : List.of(CONSOLE_1, CONSOLE_2)) {
+            console.setSystemProperty(FMUC_ENABLED_PROPERTY, "true");
+        }
+        CONSOLE_2.setRoomFederation(UNFEDERATED_ROOM_2, false, null);
+        resetFederation();
+        requireInboundNodes();
+    }
+
+    /**
+     * Switches federation of muc2 and muc4 off and then on again in the admin console, which clears what each server
+     * remembers of the federation between them (and of any other room that joined them), such as a federation that the
+     * other server no longer knows of after a restart, or occupants that never left. Call it with no users in the rooms.
+     *
+     * The joining room is switched off first, so that it does not process the joined room's notice that the federation
+     * ended, and on last.
+     */
+    protected static void resetFederation() throws Exception {
+        CONSOLE_1.setRoomFederation(FEDERATED_ROOM_1, false, FEDERATED_ROOM_2);
+        CONSOLE_2.setRoomFederation(FEDERATED_ROOM_2, false, null);
+        CONSOLE_2.setRoomFederation(FEDERATED_ROOM_2, true, null);
+        CONSOLE_1.setRoomFederation(FEDERATED_ROOM_1, true, FEDERATED_ROOM_2);
+    }
+
+    /**
+     * Checks, in each server's database, that the federated rooms list the rooms that may join them as fmuc.sql sets
+     * them, after the admin console has saved their Federation pages. The console saves the list that the server holds
+     * in memory, so a list that survives that save is the list that the server loaded.
+     *
+     * @throws AssertionError if a list is not as expected
+     */
+    protected static void requireInboundNodes() throws Exception {
+        for (final Map.Entry<String, Map<String, String>> server : EXPECTED_INBOUND_NODES.entrySet()) {
+            for (final Map.Entry<String, String> room : server.getValue().entrySet()) {
+                final String stored = fmucInboundNodes(server.getKey(), room.getKey());
+                Assertions.assertEquals(room.getValue(), stored, "Room " + room.getKey() + " on " + server.getKey()
+                        + " does not list the rooms that may join it as fmuc.sql sets them (fmucInboundNodes), after its Federation "
+                        + "page was saved, so the FMUC tests cannot show what they state.");
+            }
+        }
+    }
+
     @BeforeEach
     void requireFmuc() {
         Assumptions.assumeTrue(isFmuc(), "FMUC is not enabled for this run");
-        prefix = "fmuc-" + UUID.randomUUID() + "-";
+        if (prefix == null || !keepUsersBetweenTests()) {
+            prefix = newPrefix();
+        }
+    }
+
+    /**
+     * A new, unique start for the text that a run of a test sends.
+     */
+    protected static String newPrefix() {
+        return "fmuc-" + UUID.randomUUID() + "-";
+    }
+
+    /**
+     * Whether the users that a test joins stay joined after it, for the next test of the class. A class that performs
+     * one scenario before all of its tests, and reports each outcome as a test of its own, returns true, and calls
+     * {@link #leaveAll()} when it is done.
+     */
+    protected boolean keepUsersBetweenTests() {
+        return false;
+    }
+
+    /**
+     * After each test, every user leaves the rooms that they joined, and disconnects (unless the class keeps its users
+     * between tests).
+     */
+    @AfterEach
+    void leaveAndDisconnect() throws InterruptedException {
+        if (!keepUsersBetweenTests()) {
+            leaveAll();
+        }
     }
 
     /**
      * Every user leaves the rooms that they joined, and disconnects. Does nothing more when called again, so that a
      * subclass can call it before it restores what a test changed.
      */
-    @AfterEach
-    void leaveAndDisconnect() throws InterruptedException {
+    protected void leaveAll() throws InterruptedException {
         boolean left = false;
         for (final Occupant occupant : occupants) {
             if (occupant.connection.isConnected() && occupant.room.isJoined()) {
@@ -131,7 +244,8 @@ public abstract class BaseFmucIT extends BaseFederationIT {
      * Connects a user to a server and joins a room as that user.
      *
      * Everything that the user receives from the room (presences, messages, subject changes) is recorded from before
-     * the join, so that the presences and history that the room sends on joining are recorded too.
+     * the join, so that the presences and history that the room sends on joining are recorded too, as is every error
+     * stanza that the user's connection receives, from any address.
      *
      * @param enter changes to the request to join (for example, the history to ask for, or the presence to join with)
      */
@@ -161,12 +275,11 @@ public abstract class BaseFmucIT extends BaseFederationIT {
             occupant.presences.add((Presence) stanza);
             logger.info("{} in {} received presence: {}", nickname, room, stanza.toXML());
         }, new AndFilter(StanzaTypeFilter.PRESENCE, FromMatchesFilter.create(roomJid)));
-        // Error messages from the room or its occupants, which the room's message listener does not see.
+        // Every error stanza that the connection receives, from any address (the room, the other room, either server).
         connection.addStanzaListener(stanza -> {
-            occupant.errors.add((Message) stanza);
-            logger.info("{} in {} received an error message: {}", nickname, room, stanza.toXML());
-        }, new AndFilter(StanzaTypeFilter.MESSAGE, FromMatchesFilter.create(roomJid),
-                stanza -> ((Message) stanza).getType() == Message.Type.error));
+            occupant.errors.add(stanza);
+            logger.info("{} in {} received an error stanza: {}", nickname, room, stanza.toXML());
+        }, BaseFmucIT::isErrorMessageOrPresence);
         muc.addMessageListener(message -> {
             occupant.received.add(message);
             logger.info("{} in {} received message: {}", nickname, room, message.toXML());
@@ -178,6 +291,11 @@ public abstract class BaseFmucIT extends BaseFederationIT {
         muc.join(builder.build());
         logger.info("{}@{} joined {} as {}.", user, domain, room, nickname);
         return occupant;
+    }
+
+    private static boolean isErrorMessageOrPresence(Stanza stanza) {
+        return (stanza instanceof Message message && message.getType() == Message.Type.error)
+                || (stanza instanceof Presence presence && presence.getType() == Presence.Type.error);
     }
 
     /**
@@ -207,11 +325,34 @@ public abstract class BaseFmucIT extends BaseFederationIT {
     }
 
     /**
+     * One user in each federated room (user1 in muc2, user4 in muc4), with federation between the rooms carrying
+     * messages in both directions.
+     */
+    protected record Federated(Occupant first, Occupant second) {
+    }
+
+    /**
+     * Puts user1 in muc2 and user4 in muc4, with nicknames of this run's own, asking for no history, and waits until
+     * messages cross between the rooms in both directions.
+     */
+    protected Federated federate() throws Exception {
+        final String id = shortId();
+        final Occupant first = join(XMPP1_PORT, XMPP1_DOMAIN, USER_1, PASSWORD, FEDERATED_ROOM_1, USER_1 + "-" + id,
+                MucEnterConfiguration.Builder::requestNoHistory);
+        final Occupant second = join(XMPP2_PORT, XMPP2_DOMAIN, USER_4, PASSWORD, FEDERATED_ROOM_2, USER_4 + "-" + id,
+                MucEnterConfiguration.Builder::requestNoHistory);
+        awaitFederation(first, second);
+        awaitFederation(second, first);
+        return new Federated(first, second);
+    }
+
+    /**
      * Sends probe messages from the sender's room until one is seen in the recipient's room, as federation between the
      * rooms starts only when an occupant joins.
      */
     protected void awaitFederation(Occupant sender, Occupant recipient) throws Exception {
-        final Instant deadline = Instant.now().plus(FEDERATION_TIMEOUT);
+        final Instant start = Instant.now();
+        final Instant deadline = start.plus(FEDERATION_TIMEOUT);
         int probes = 0;
         while (Instant.now().isBefore(deadline)) {
             final String probe = prefix + "probe-" + (++probes);
@@ -222,11 +363,113 @@ public abstract class BaseFmucIT extends BaseFederationIT {
             }
         }
         Assertions.fail("No message sent in " + sender.room.getRoom() + " was seen in " + recipient.room.getRoom()
-                + " within " + FEDERATION_TIMEOUT.toSeconds() + " seconds of both occupants joining (" + probes + " probes sent).");
+                + " within " + Duration.between(start, Instant.now()).toSeconds() + " seconds of both occupants joining ("
+                + probes + " probes sent).");
     }
 
     /**
-     * Waits until a condition holds, checking it every 100 ms, or the timeout passes.
+     * Whether probes sent in each direction were seen on the other side, how long after the first probe the first one
+     * to be seen was sent (null if none was seen), to within the interval between probes, and how long the probing took.
+     */
+    protected record Crossing(boolean firstToSecond, boolean secondToFirst, Duration firstToSecondAfter, Duration secondToFirstAfter,
+                              Duration waited) {
+        boolean both() {
+            return firstToSecond && secondToFirst;
+        }
+
+        String describe() {
+            return "messages from muc2 on the first server to muc4 on the second " + (firstToSecond ? "crossed" : "did not cross")
+                    + ", from muc4 to muc2 " + (secondToFirst ? "crossed" : "did not cross")
+                    + " (probes sent for " + waited.toSeconds() + " seconds)";
+        }
+    }
+
+    /**
+     * Sends a probe message from each user every {@link #PROBE_INTERVAL}, as a busy room would, until a probe from each
+     * has been seen by the other, or the timeout passes.
+     *
+     * @param first  the user in muc2 on the first server
+     * @param second the user in muc4 on the second server
+     */
+    protected Crossing awaitCrossing(Occupant first, Occupant second, Duration timeout) throws Exception {
+        final List<String> fromFirst = new ArrayList<>();
+        final List<String> fromSecond = new ArrayList<>();
+        final List<Instant> sentAt = new ArrayList<>();
+        final Instant start = Instant.now();
+        final Instant deadline = start.plus(timeout);
+        Duration firstToSecondAfter = null;
+        Duration secondToFirstAfter = null;
+        int probes = 0;
+        while (true) {
+            probes++;
+            sentAt.add(Instant.now());
+            if (firstToSecondAfter == null) {
+                fromFirst.add(prefix + "crossing-probe-" + probes + "-from-muc2");
+                sendIfConnected(first, fromFirst.get(fromFirst.size() - 1));
+            }
+            if (secondToFirstAfter == null) {
+                fromSecond.add(prefix + "crossing-probe-" + probes + "-from-muc4");
+                sendIfConnected(second, fromSecond.get(fromSecond.size() - 1));
+            }
+            Thread.sleep(PROBE_INTERVAL.toMillis());
+            if (firstToSecondAfter == null) {
+                firstToSecondAfter = firstSeen(fromFirst, second, sentAt, start);
+            }
+            if (secondToFirstAfter == null) {
+                secondToFirstAfter = firstSeen(fromSecond, first, sentAt, start);
+            }
+            if ((firstToSecondAfter != null && secondToFirstAfter != null) || !Instant.now().isBefore(deadline)) {
+                break;
+            }
+        }
+        final Crossing crossing = new Crossing(firstToSecondAfter != null, secondToFirstAfter != null, firstToSecondAfter,
+                secondToFirstAfter, Duration.between(start, Instant.now()));
+        logger.info("Observed: after {} probe round(s), {}; the first probe seen from muc2 was sent {} s after the first probe, the first seen from muc4 {} s after it.",
+                probes, crossing.describe(), crossing.firstToSecondAfter() == null ? "-" : crossing.firstToSecondAfter().toSeconds(),
+                crossing.secondToFirstAfter() == null ? "-" : crossing.secondToFirstAfter().toSeconds());
+        return crossing;
+    }
+
+    /**
+     * The time after the first probe round at which the earliest of the probes that the recipient has seen was sent, or
+     * null if it has seen none. Probes are sent one per round, so the n-th probe in the list was sent in the n-th round.
+     */
+    private static Duration firstSeen(List<String> probes, Occupant recipient, List<Instant> sentAt, Instant start) {
+        for (int i = 0; i < probes.size(); i++) {
+            if (recipient.hasBody(probes.get(i))) {
+                return Duration.between(start, sentAt.get(i));
+            }
+        }
+        return null;
+    }
+
+    private static void sendIfConnected(Occupant sender, String body) {
+        try {
+            sender.room.sendMessage(body);
+        } catch (Exception e) {
+            // A user whose connection is gone cannot send; the probe is simply not seen.
+            logger.warn("{} could not send {}: {}", sender.nickname, body, e.toString());
+        }
+    }
+
+    /**
+     * The part of the run's prefix that tests use in nicknames and in the names of other things they create.
+     */
+    protected String shortId() {
+        return prefix.substring("fmuc-".length(), "fmuc-".length() + 8);
+    }
+
+    /**
+     * What is left of the {@link #ABSENCE_WINDOW} that started when something was sent: how long a user must still be
+     * watched for it, so that every check that it did not arrive has the whole window from the send.
+     */
+    protected static Duration absenceWindowFrom(Instant sent) {
+        final Duration remaining = Duration.between(Instant.now(), sent.plus(ABSENCE_WINDOW));
+        return remaining.isNegative() ? Duration.ZERO : remaining;
+    }
+
+    /**
+     * Waits until a condition holds, checking it every {@link #POLL_INTERVAL}, or the timeout passes.
      *
      * @return whether the condition held in time
      */
@@ -239,7 +482,88 @@ public abstract class BaseFmucIT extends BaseFederationIT {
             if (!Instant.now().isBefore(deadline)) {
                 return false;
             }
-            Thread.sleep(100);
+            Thread.sleep(POLL_INTERVAL.toMillis());
+        }
+    }
+
+    /**
+     * The lines of a server's log that contain a text and were not among the lines found before (by line number and
+     * content), so that a comparison cannot fail if the log is rotated in between.
+     */
+    protected static List<String> newServerLogLines(String domain, String text, List<String> before) throws Exception {
+        final Set<String> earlier = new HashSet<>(before);
+        return serverLogLinesContaining(domain, text).stream().filter(line -> !earlier.contains(line)).toList();
+    }
+
+    /**
+     * Waits until a server's log has a line that contains each of the given texts and was not among the lines found
+     * before.
+     *
+     * @param before the lines that contained the first text before (see {@link FederatedTestEnvironment#serverLogLinesContaining})
+     * @return the first such line, or empty if none appeared in time
+     */
+    protected static Optional<String> awaitNewServerLogLine(String domain, List<String> before, Duration timeout, String text,
+                                                            String... alsoContaining) throws Exception {
+        final AtomicReference<String> found = new AtomicReference<>();
+        final Instant deadline = Instant.now().plus(timeout);
+        while (true) {
+            newServerLogLines(domain, text, before).stream()
+                    .filter(line -> List.of(alsoContaining).stream().allMatch(line::contains))
+                    .findFirst()
+                    .ifPresent(found::set);
+            if (found.get() != null || !Instant.now().isBefore(deadline)) {
+                return Optional.ofNullable(found.get());
+            }
+            Thread.sleep(POLL_INTERVAL.toMillis());
+        }
+    }
+
+    /**
+     * Waits until the Federation page of a room shows that it has no federation in progress or established.
+     *
+     * @return whether it did in time
+     */
+    protected static boolean awaitNoOngoingFederation(AdminConsole console, String room, Duration timeout) throws Exception {
+        final Instant deadline = Instant.now().plus(timeout);
+        while (true) {
+            if (console.roomFederationText(room).contains(NO_ONGOING_FEDERATION)) {
+                return true;
+            }
+            if (!Instant.now().isBefore(deadline)) {
+                return false;
+            }
+            Thread.sleep(POLL_INTERVAL.toMillis() * 5);
+        }
+    }
+
+    /**
+     * A step of restoring the environment after a test, which may throw.
+     */
+    protected interface Step {
+        void run() throws Exception;
+    }
+
+    /**
+     * Runs a step of restoring the environment, recording rather than throwing what goes wrong, so that the steps after
+     * it are still attempted.
+     */
+    protected static void attempt(List<Exception> problems, Step step) {
+        try {
+            step.run();
+        } catch (Exception e) {
+            logger.error("A step of restoring the environment failed.", e);
+            problems.add(e);
+        }
+    }
+
+    /**
+     * Throws the problems that {@link #attempt} recorded, if there were any.
+     */
+    protected static void throwIfAny(List<Exception> problems) {
+        if (!problems.isEmpty()) {
+            final IllegalStateException failure = new IllegalStateException("Could not restore the environment after the test.");
+            problems.forEach(failure::addSuppressed);
+            throw failure;
         }
     }
 
@@ -253,7 +577,8 @@ public abstract class BaseFmucIT extends BaseFederationIT {
         final List<Message> received = Collections.synchronizedList(new ArrayList<>());
         final List<Presence> presences = Collections.synchronizedList(new ArrayList<>());
         final List<String> subjects = Collections.synchronizedList(new ArrayList<>());
-        final List<Message> errors = Collections.synchronizedList(new ArrayList<>());
+        // Every error message and error presence that the user's connection received, from any address.
+        final List<Stanza> errors = Collections.synchronizedList(new ArrayList<>());
 
         Occupant(AbstractXMPPConnection connection, MultiUserChat room, String nickname) {
             this.connection = connection;
@@ -275,6 +600,15 @@ public abstract class BaseFmucIT extends BaseFederationIT {
                 return found.get() != null;
             }, timeout);
             return Optional.ofNullable(found.get());
+        }
+
+        /**
+         * Whether a message with the given body has been seen.
+         */
+        boolean hasBody(String body) {
+            synchronized (received) {
+                return received.stream().anyMatch(message -> body.equals(message.getBody()));
+            }
         }
 
         /**
@@ -332,6 +666,15 @@ public abstract class BaseFmucIT extends BaseFederationIT {
                     .map(address -> address.getResourceOrEmpty().toString())
                     .sorted()
                     .collect(Collectors.joining(", ", "[", "]"));
+        }
+
+        /**
+         * The error stanzas that this user's connection received, for failure messages.
+         */
+        String describeErrors() {
+            synchronized (errors) {
+                return errors.stream().map(stanza -> stanza.toXML().toString()).collect(Collectors.joining(", ", "[", "]"));
+            }
         }
 
         /**

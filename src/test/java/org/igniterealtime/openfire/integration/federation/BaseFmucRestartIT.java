@@ -1,0 +1,298 @@
+package org.igniterealtime.openfire.integration.federation;
+
+import org.jivesoftware.smack.packet.Presence;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.Assumptions;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestInstance;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
+
+import static org.igniterealtime.openfire.integration.federation.FederatedTestEnvironment.*;
+
+/**
+ * Base class for integration tests of how FMUC (XEP-0289, federated MUC) recovers when one of the two servers goes down
+ * and comes back: a user is in each federated room, with messages crossing in both directions; one server goes down
+ * (as each subclass says: stopped, its process crashed, or its whole host failed); the user on the other server (the
+ * survivor) sends a message while it is down; the server is started again, and its user reconnects and rejoins with
+ * the same nickname, asking for history.
+ *
+ * The scenario is performed once, before the tests of the class ({@link #performScenario()}), and each test reports
+ * one outcome of it, so that each outcome passes or fails on its own and the server is restarted only once per class.
+ * The users stay joined from one test of the class to the next, and everything is restored after the last.
+ *
+ * The first server's room, muc2, joins the second server's room, muc4. A subclass restarts the joining server (the
+ * first) or the joined server (the second); the defects differ (OF-2908).
+ */
+@TestInstance(TestInstance.Lifecycle.PER_CLASS)
+public abstract class BaseFmucRestartIT extends BaseFmucIT {
+    private static final Logger logger = LoggerFactory.getLogger(BaseFmucRestartIT.class);
+
+    // Time for messages to cross again after the server is back. Openfire opens a new server-to-server connection when
+    // it next has a stanza for the other server, which takes a second or two in this environment, so a minute allows for
+    // several attempts.
+    private static final Duration RECOVERY_TIMEOUT = Duration.ofSeconds(60);
+
+    // How long the survivor is watched, after the other server goes down, for the occupants of that server to leave. A
+    // server that is shut down, or whose process ends, closes its server-to-server connections as it goes, so the
+    // survivor's server can tell at once.
+    private static final Duration SERVER_DOWN_OBSERVATION = Duration.ofSeconds(30);
+
+    // How many messages of history the user who rejoins asks for: enough for every message of the scenario.
+    private static final int REJOIN_HISTORY_STANZAS = 50;
+
+    /**
+     * How the server goes down before it is started again.
+     */
+    protected enum Failure {
+        /** Stopped (docker stop): Openfire shuts down as on a host shutdown. */
+        STOP("was stopped and started again", "stopped"),
+        /** Its process killed (docker kill): Openfire does not shut down, but the operating system still closes its connections. */
+        PROCESS_CRASH("had its process crash and was started again", "crashed"),
+        /**
+         * Its host failed: the link between the servers goes silent first (the relay holds everything back, nothing is
+         * closed), then the process is killed and started again, and only then does the link come back. Nothing that
+         * the server does as it goes down reaches the other server while it is down.
+         */
+        HOST_FAILURE("had its host fail and was started again", "failed with its host");
+
+        private final String restarted;
+        private final String down;
+
+        Failure(String restarted, String down) {
+            this.restarted = restarted;
+            this.down = down;
+        }
+    }
+
+    /**
+     * Whether the server that goes down is the first (whose room, muc2, joins muc4), rather than the second.
+     */
+    protected abstract boolean restartsJoiningServer();
+
+    /**
+     * How the server goes down.
+     */
+    protected abstract Failure failure();
+
+    // What the scenario showed, for the tests to report.
+    private Occupant survivor;
+    private String returningNickname;
+    private String sentWhileDown;
+    private boolean sawLeaveWhileDown;
+    private Crossing crossing;
+    private boolean missedMessageArrived;
+    private long missedMessageWaitedSeconds;
+    private boolean sawLeaveThenReturn;
+    private int survivorServerEntries;
+    private String survivorOccupantsAfterReturn;
+    private boolean relayHeld;
+
+    @Override
+    protected boolean keepUsersBetweenTests() {
+        return true;
+    }
+
+    private String restartedDescription() {
+        return restartsJoiningServer() ? "the first server" : "the second server";
+    }
+
+    private String restartedRoom() {
+        return restartsJoiningServer() ? "muc2 on the first server" : "muc4 on the second server";
+    }
+
+    private String survivorRoom() {
+        return restartsJoiningServer() ? "muc4 on the second server" : "muc2 on the first server";
+    }
+
+    private String context() {
+        return "After " + restartedDescription() + " " + failure().restarted + " and " + returningNickname + " reconnected and rejoined "
+                + restartedRoom() + ", ";
+    }
+
+    /**
+     * Performs the scenario, recording what it shows. Only what a scenario needs in order to show anything is asserted
+     * here (each sender sees their own message, the server comes back), so that every outcome is reported by its own test.
+     */
+    @BeforeAll
+    void performScenario() throws Exception {
+        Assumptions.assumeTrue(isFmuc(), "FMUC is not enabled for this run");
+        prefix = newPrefix();
+        final String restartedDomain = restartsJoiningServer() ? XMPP1_DOMAIN : XMPP2_DOMAIN;
+        final String survivorDomain = restartsJoiningServer() ? XMPP2_DOMAIN : XMPP1_DOMAIN;
+        final String survivorRoomAddress = restartsJoiningServer() ? FEDERATED_ROOM_2 : FEDERATED_ROOM_1;
+        final AdminConsole survivorConsole = restartsJoiningServer() ? CONSOLE_2 : CONSOLE_1;
+
+        final Federated federated = federate();
+        survivor = restartsJoiningServer() ? federated.second() : federated.first();
+        final Occupant leaving = restartsJoiningServer() ? federated.first() : federated.second();
+        returningNickname = leaving.nickname;
+        final int presencesBeforeDown = survivor.presences.size();
+
+        // The server goes down, and the survivor sends a message.
+        if (failure() == Failure.HOST_FAILURE) {
+            relayHeld = true;
+            holdRelayed();
+        }
+        if (failure() == Failure.STOP) {
+            stopServer(restartedDomain);
+        } else {
+            killServer(restartedDomain);
+        }
+        sawLeaveWhileDown = survivor.awaitOccupant(returningNickname, false, SERVER_DOWN_OBSERVATION);
+        logger.info("Observed: after {} {}, {} in {} {} {} leave within {} seconds; occupants seen: {}.", restartedDescription(), failure().down,
+                survivor.nickname, survivorRoom(), sawLeaveWhileDown ? "saw" : "did not see", returningNickname,
+                SERVER_DOWN_OBSERVATION.toSeconds(), survivor.describeOccupants());
+        sentWhileDown = prefix + "sent-while-" + restartedDomain + "-was-down";
+        survivor.room.sendMessage(sentWhileDown);
+        Assertions.assertTrue(survivor.awaitBody(sentWhileDown, DELIVERY_TIMEOUT).isPresent(), survivor.nickname + " sent a message in "
+                + survivorRoom() + " while " + restartedDescription() + " was down, and did not see it, so the scenario could not show anything.");
+
+        // The server comes back, and its user reconnects and rejoins, asking for history.
+        startServer(restartedDomain);
+        if (relayHeld) {
+            releaseRelayed();
+            relayHeld = false;
+        }
+        final Instant back = Instant.now();
+        final Occupant rejoined = join(restartsJoiningServer() ? XMPP1_PORT : XMPP2_PORT, restartedDomain,
+                restartsJoiningServer() ? USER_1 : USER_4, PASSWORD, restartsJoiningServer() ? FEDERATED_ROOM_1 : FEDERATED_ROOM_2,
+                returningNickname, enter -> enter.requestMaxStanzasHistory(REJOIN_HISTORY_STANZAS));
+        crossing = restartsJoiningServer() ? awaitCrossing(rejoined, survivor, RECOVERY_TIMEOUT) : awaitCrossing(survivor, rejoined, RECOVERY_TIMEOUT);
+        missedMessageArrived = rejoined.awaitBody(sentWhileDown, ABSENCE_WINDOW).isPresent();
+        missedMessageWaitedSeconds = Duration.between(back, Instant.now()).toSeconds();
+
+        // Whether the survivor saw the user leave and then come back, and how many occupants with that nickname the
+        // survivor's server holds.
+        await(() -> leaveThenReturnSeen(presencesBeforeDown), DELIVERY_TIMEOUT);
+        sawLeaveThenReturn = leaveThenReturnSeen(presencesBeforeDown) && survivor.seesOccupant(returningNickname);
+        survivorServerEntries = survivorConsole.occupantsWithNickname(survivorRoomAddress, returningNickname);
+        survivorOccupantsAfterReturn = survivor.describeOccupants();
+        logger.info("Observed: after {} {}, {} saw the occupants {}; {} saw {} and the presences of {}: {}; the Occupants page of {} on {} lists {} occupant(s) named {}.",
+                restartedDescription(), failure().restarted, rejoined.nickname, rejoined.describeOccupants(), survivor.nickname,
+                survivorOccupantsAfterReturn, returningNickname, survivor.describePresencesOf(returningNickname), survivorRoomAddress,
+                survivorDomain, survivorServerEntries, returningNickname);
+    }
+
+    /**
+     * Whether the survivor received, after the server went down, an unavailable presence of the returning user followed
+     * by an available one.
+     */
+    private boolean leaveThenReturnSeen(int presencesBeforeDown) {
+        synchronized (survivor.presences) {
+            final List<Presence> since = new ArrayList<>(survivor.presences.subList(presencesBeforeDown, survivor.presences.size()));
+            boolean left = false;
+            for (final Presence presence : since) {
+                if (!returningNickname.equals(presence.getFrom().getResourceOrEmpty().toString())) {
+                    continue;
+                }
+                if (presence.getType() == Presence.Type.unavailable) {
+                    left = true;
+                } else if (left && presence.isAvailable()) {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+
+    /**
+     * New messages that the returning user sends are seen by the survivor.
+     */
+    @Test
+    void newMessagesFromRestartedServerCrossAgain() {
+        final boolean fromRestarted = restartsJoiningServer() ? crossing.firstToSecond() : crossing.secondToFirst();
+        Assertions.assertTrue(fromRestarted, context() + "a user in " + survivorRoom() + " expected to see new messages that "
+                + returningNickname + " sent, but saw none of those sent over " + crossing.waited().toSeconds() + " seconds.");
+    }
+
+    /**
+     * New messages that the survivor sends are seen by the returning user.
+     */
+    @Test
+    void newMessagesToRestartedServerCrossAgain() {
+        final boolean toRestarted = restartsJoiningServer() ? crossing.secondToFirst() : crossing.firstToSecond();
+        Assertions.assertTrue(toRestarted, context() + returningNickname + " expected to see new messages that " + survivor.nickname
+                + " sent in " + survivorRoom() + ", but saw none of those sent over " + crossing.waited().toSeconds() + " seconds.");
+    }
+
+    /**
+     * The message that the survivor sent while the other server was down reaches the returning user (as history, or
+     * otherwise).
+     *
+     * XEP-0289 leaves undefined whether nodes catch up on what they missed; that they do is a decision of this project;
+     * the XEP does not require it. This outcome also depends on other defects being fixed. When the joining server
+     * (the first) is restarted, the message is in muc4's history, and can reach the returning user only in the answer
+     * to muc2's new request to join muc4: so muc4 must answer it at all (it treats it as an ordinary join, as it still
+     * holds muc2's join from before the restart, OF-2908), muc2 must keep the history in that answer (it discards it),
+     * and muc2 must pass it to the user whose join started federation (it sends that user its own history before the
+     * answer arrives). When the joined server (the second) is restarted, the message was bounced while it was down, and
+     * nothing sends it again; muc4 must also accept muc2 again (it ignores muc2 as an unknown room, OF-2908).
+     */
+    @Test
+    void messageSentWhileServerWasDownArrivesAfterwards() {
+        Assertions.assertTrue(missedMessageArrived, context() + returningNickname + " expected to see the message that " + survivor.nickname
+                + " sent in " + survivorRoom() + " while " + restartedDescription() + " was down (in the room's history or otherwise), "
+                + "but had not seen it " + missedMessageWaitedSeconds + " seconds after the server was back. New messages: "
+                + crossing.describe() + ".");
+    }
+
+    /**
+     * The survivor sees the returning user leave and then come back, and the survivor's server holds that user once:
+     * the return is a new presence after a leave, not an occupant that never left, and the server does not hold an
+     * entry for the user's old session as well as one for the new.
+     */
+    @Test
+    void survivorSeesReturningUserOnceAfterSeeingThemLeave() {
+        Assertions.assertAll(
+                () -> Assertions.assertTrue(sawLeaveThenReturn, context() + survivor.nickname + " in " + survivorRoom()
+                        + " expected to see " + returningNickname + " leave and then come back, but received the presences "
+                        + survivor.describePresencesOf(returningNickname) + " from them since the server went down. The occupants they saw: "
+                        + survivorOccupantsAfterReturn + "."),
+                () -> Assertions.assertEquals(1, survivorServerEntries, context() + "the Occupants page of " + survivorRoom()
+                        + " expected to list one occupant named " + returningNickname + ", but listed " + survivorServerEntries + "."));
+    }
+
+    /**
+     * While the other server is down, the survivor sees its occupants leave the room, within
+     * 30 seconds: the survivor's server can tell, as the connections from the other
+     * server close as it goes down.
+     */
+    @Test
+    void survivorSeesOccupantsOfDownServerLeaveWhileItIsDown() {
+        Assertions.assertTrue(sawLeaveWhileDown, "After " + restartedDescription() + " " + failure().down + ", " + survivor.nickname
+                + " in " + survivorRoom() + " expected to see " + returningNickname + ", who was in " + restartedRoom()
+                + ", leave the room, but still saw them " + SERVER_DOWN_OBSERVATION.toSeconds() + " seconds later.");
+    }
+
+    /**
+     * Restores the environment after the last test of the class, whether the scenario succeeded or not: the link is
+     * released, both servers are running, the users leave, and federation of both rooms is switched off and on again.
+     */
+    @AfterAll
+    void restoreAfterScenario() throws Exception {
+        if (!isFmuc()) {
+            return;
+        }
+        final List<Exception> problems = new ArrayList<>();
+        attempt(problems, () -> {
+            if (relayHeld) {
+                releaseRelayed();
+                relayHeld = false;
+            }
+        });
+        for (final String domain : List.of(XMPP1_DOMAIN, XMPP2_DOMAIN)) {
+            attempt(problems, () -> startServer(domain));
+        }
+        attempt(problems, this::leaveAll);
+        attempt(problems, BaseFmucIT::resetFederation);
+        throwIfAny(problems);
+    }
+}

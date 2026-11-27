@@ -1,5 +1,8 @@
 package org.igniterealtime.openfire.integration.federation;
 
+import org.jivesoftware.smack.packet.Presence;
+import org.jivesoftware.smackx.muc.MUCAffiliation;
+import org.jivesoftware.smackx.muc.MUCRole;
 import org.jivesoftware.smackx.muc.MucEnterConfiguration;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
@@ -10,26 +13,40 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.function.Consumer;
 
 import static org.igniterealtime.openfire.integration.federation.FederatedTestEnvironment.*;
 
 /**
  * Integration tests of which rooms may join a room in FMUC (XEP-0289, federated MUC). An administrator federates muc2
- * on the first server with muc4 on the second, by naming muc4 as the room that muc2 joins. A room that no administrator
- * named, here muc3 on the second server, should not be able to join muc2 and so see and take part in its conversation.
+ * on the first server with muc4 on the second, by naming muc4 as the room that muc2 joins, and each of the two rooms
+ * lists the rooms that may join it (fmuc.sql): muc4 lists muc2, and muc2 lists one room of the tests' fake FMUC node
+ * only. Openfire documents a list as "allow only the rooms on the list" (MUCRoom.setFmucInboundNodes). A room that is
+ * not on muc2's list should therefore not be able to join muc2 and so see and take part in its conversation. XEP-0289
+ * leaves to the implementation which rooms may join ("rabbithole may reject the join, if elsinor is not permitted to
+ * federate"), and defines the rejection that the joined room then sends.
  *
- * Before each test, federation of muc3 is enabled in the admin console of the second server, with muc2 as the room that
- * it joins, as an administrator of the second server alone could do; muc2 and muc4 are configured as in the other FMUC
- * tests. After each test, whether it passed or not, muc3 is set back to not federated, and federation of muc2 and muc4
- * is switched off and on again with no occupants, which clears what each server remembers of the test.
+ * Each test puts one user in muc2 and one in muc4 and waits until messages cross between them. Two kinds of unlisted
+ * room then ask to join muc2:
  *
- * Each test puts one user in muc2 and one in muc4, waits until messages cross between them, and then has a user of the
- * second server join muc3, which makes muc3 ask muc2 to join it. The tests then assert that nothing crosses between muc3
- * and muc2 (or muc4, through muc2). On Openfire 5.2.0 and earlier a room with federation enabled accepts a join from any
- * room, so several of these tests fail.
+ * - muc3 on the second server, an ordinary Openfire room. Before each test, federation of muc3 is enabled in the admin
+ *   console of the second server, with muc2 as the room that it joins, as an administrator of the second server alone
+ *   could do. A user of the second server joins muc3, which makes muc3 ask muc2 to join it; the test waits until the
+ *   second server's log shows that muc3 asked and was answered, so that a muc3 that never asked cannot pass for a muc2
+ *   that refused. The tests then assert what users see: that nothing crosses between muc3 and muc2 (or muc4, through
+ *   muc2). What muc3 discards on its own side is invisible to them: an Openfire room that joins discards the history in
+ *   the answer it is sent (see FmucOccupantsIT), so no test here relies on what muc3's users receive as history.
+ * - a room named "unlisted" on the fake FMUC node ({@link FakeFmucNode}), which sees for itself what muc2 sends it: a
+ *   rejection, or occupants, history and later messages.
+ *
+ * After each test, whether it passed or not, the fake node's occupant leaves and the node disconnects, muc3 is set back
+ * to not federated, and federation of muc2 and muc4 is switched off and on again with no occupants, which clears what
+ * each server remembers of the test. On Openfire 5.2.0 and earlier the joined room never reads its list, so a room with
+ * federation enabled accepts a join from any room, and these tests fail.
  */
 @Tag("fmuc")
 public class FmucAccessIT extends BaseFmucIT {
@@ -38,14 +55,19 @@ public class FmucAccessIT extends BaseFmucIT {
     // The room that no administrator federated with muc2, but whose own federation settings name muc2.
     private static final String UNLISTED_ROOM = UNFEDERATED_ROOM_2;
 
-    // How many messages of history a user who joins the unlisted room asks for.
-    private static final int HISTORY_STANZAS = 20;
+    // The room on the fake FMUC node that is on no list, by name and address.
+    private static final String UNLISTED_NODE_ROOM = FMUC_UNLISTED_PEER_ROOM.substring(0, FMUC_UNLISTED_PEER_ROOM.indexOf('@'));
 
-    // Time for the join of the unlisted room to muc2 to be answered, after a user has joined the unlisted room.
-    private static final Duration JOIN_SETTLE = Duration.ofSeconds(5);
+    // Time for muc2 to answer a request to join it, over the server-to-server connection.
+    private static final Duration JOIN_RESPONSE_TIMEOUT = Duration.ofSeconds(30);
 
-    private static final AdminConsole CONSOLE_1 = new AdminConsole(XMPP1_ADMIN_CONSOLE_PORT);
-    private static final AdminConsole CONSOLE_2 = new AdminConsole(XMPP2_ADMIN_CONSOLE_PORT);
+    // What the second server logs when muc3 asks muc2 to join it, and when muc3 has received the whole answer (a
+    // rejection, or the occupants, history and subject of muc2), at level DEBUG (FMUCHandler).
+    private static final String ASKED_TO_JOIN = "Attempting to establish federation by joining '" + FEDERATED_ROOM_1 + "'";
+    private static final String ANSWER_RECEIVED = "Received a complete FMUC join response from '" + FEDERATED_ROOM_1 + "'";
+
+    // What the first server logs when muc2 accepts or rejects a request to join it (FMUCHandler), for the record.
+    private static final String JOIN_REQUEST_DECIDED = "join request of remote joining peer";
 
     /**
      * A user in muc2 and a user in muc4, federated with each other, and a user who joined the unlisted room afterwards.
@@ -53,12 +75,16 @@ public class FmucAccessIT extends BaseFmucIT {
     private record Rooms(Occupant member, Occupant peer, Occupant outsider) {
     }
 
+    private FakeFmucNode node;
+
     @BeforeEach
     void federateUnlistedRoomWithMuc2() throws Exception {
         if (isFmuc()) {
             CONSOLE_2.setRoomFederation(UNLISTED_ROOM, true, FEDERATED_ROOM_1);
         }
     }
+
+    // --- muc3, an Openfire room on the second server, asks to join muc2 ---------------------------------------------
 
     /**
      * muc2 refuses muc3's request to join it: its Federation page in the admin console does not list muc3 as a room
@@ -68,7 +94,8 @@ public class FmucAccessIT extends BaseFmucIT {
     void roomThatIsNotAConfiguredPeerCannotJoinFederatedRoom() throws Exception {
         // Arrange, Act
         final Rooms rooms = joinAll(MucEnterConfiguration.Builder::requestNoHistory);
-        final boolean memberSeesOutsider = rooms.member().awaitOccupant(rooms.outsider().nickname, true, ABSENCE_WINDOW);
+        final Instant joined = Instant.now();
+        final boolean memberSeesOutsider = rooms.member().awaitOccupant(rooms.outsider().nickname, true, absenceWindowFrom(joined));
         final String federationPage = CONSOLE_1.roomFederationText(FEDERATED_ROOM_1);
         final boolean listed = federationPage.contains(UNLISTED_ROOM);
         logger.info("Observed: the Federation page of {} {} {}.", FEDERATED_ROOM_1, listed ? "lists" : "does not list", UNLISTED_ROOM);
@@ -76,11 +103,11 @@ public class FmucAccessIT extends BaseFmucIT {
         // Assert
         Assertions.assertAll(
                 () -> Assertions.assertFalse(listed, "The Federation page of " + FEDERATED_ROOM_1 + " on the first server lists "
-                        + UNLISTED_ROOM + " as a room federated with it, although no administrator of the first server named it: "
-                        + "muc2 accepted muc3's request to join it."),
+                        + UNLISTED_ROOM + " as a room federated with it, although muc2's list of the rooms that may join it does not "
+                        + "name it: muc2 accepted muc3's request to join it."),
                 () -> Assertions.assertFalse(memberSeesOutsider, "A user in muc2 on the first server saw " + rooms.outsider().nickname
-                        + ", who joined muc3 on the second server, among the occupants of muc2, although no administrator of the "
-                        + "first server federated muc3 with muc2."));
+                        + ", who joined muc3 on the second server, among the occupants of muc2, although muc2's list of the rooms that "
+                        + "may join it does not name muc3."));
     }
 
     /**
@@ -90,46 +117,18 @@ public class FmucAccessIT extends BaseFmucIT {
     void userInUnlistedRoomDoesNotSeeOccupantsOfFederatedRoom() throws Exception {
         // Arrange, Act
         final Rooms rooms = joinAll(MucEnterConfiguration.Builder::requestNoHistory);
-        final boolean seesMember = rooms.outsider().awaitOccupant(rooms.member().nickname, true, ABSENCE_WINDOW);
-        final boolean seesPeer = rooms.outsider().awaitOccupant(rooms.peer().nickname, true, Duration.ZERO);
+        final Instant joined = Instant.now();
+        final boolean seesMember = rooms.outsider().awaitOccupant(rooms.member().nickname, true, absenceWindowFrom(joined));
+        final boolean seesPeer = rooms.outsider().awaitOccupant(rooms.peer().nickname, true, absenceWindowFrom(joined));
 
         // Assert
         Assertions.assertAll(
-                () -> Assertions.assertFalse(seesMember, "A user in muc3 on the second server, a room that no administrator federated "
-                        + "with muc2, saw " + rooms.member().nickname + ", an occupant of muc2 on the first server, among its occupants. "
-                        + "The occupants they saw: " + rooms.outsider().describeOccupants() + "."),
-                () -> Assertions.assertFalse(seesPeer, "A user in muc3 on the second server, a room that no administrator federated "
-                        + "with muc2, saw " + rooms.peer().nickname + ", an occupant of muc4 (federated with muc2), among its occupants. "
-                        + "The occupants they saw: " + rooms.outsider().describeOccupants() + "."));
-    }
-
-    /**
-     * A user who joins muc3, asking for the room's history, is not sent the history of muc2.
-     *
-     * Openfire sends its history to a room whose join it accepts (FMUCHandler.afterJoinSendHistory), but on 5.2.0 and
-     * earlier the joining room discards the history it receives (see FmucOccupantsIT), so this test passing does not
-     * show that muc2 refused muc3.
-     */
-    @Test
-    void userInUnlistedRoomDoesNotReceiveHistoryOfFederatedRoom() throws Exception {
-        // Arrange: a message in muc2 before muc3 asks to join it.
-        final Occupant member = join(XMPP1_PORT, XMPP1_DOMAIN, USER_1, PASSWORD, FEDERATED_ROOM_1, USER_1 + "-" + shortId(),
-                MucEnterConfiguration.Builder::requestNoHistory);
-        final Occupant peer = join(XMPP2_PORT, XMPP2_DOMAIN, USER_4, PASSWORD, FEDERATED_ROOM_2, USER_4 + "-" + shortId(),
-                MucEnterConfiguration.Builder::requestNoHistory);
-        awaitFederation(member, peer);
-        final String earlier = prefix + "sent-in-muc2-before-muc3-joined";
-        member.room.sendMessage(earlier);
-        Assertions.assertTrue(member.awaitBody(earlier, DELIVERY_TIMEOUT).isPresent(),
-                "The sender did not see its own message in muc2, so the test could not show anything.");
-
-        // Act
-        final Occupant outsider = joinOutsider(enter -> enter.requestMaxStanzasHistory(HISTORY_STANZAS));
-
-        // Assert
-        Assertions.assertTrue(outsider.awaitBody(earlier, ABSENCE_WINDOW).isEmpty(),
-                "A user who joined muc3 on the second server, a room that no administrator federated with muc2, was sent a "
-                + "message from the history of muc2 on the first server.");
+                () -> Assertions.assertFalse(seesMember, "A user in muc3 on the second server, a room that muc2 does not list as one "
+                        + "that may join it, saw " + rooms.member().nickname + ", an occupant of muc2 on the first server, among its "
+                        + "occupants. The occupants they saw: " + rooms.outsider().describeOccupants() + "."),
+                () -> Assertions.assertFalse(seesPeer, "A user in muc3 on the second server, a room that muc2 does not list as one "
+                        + "that may join it, saw " + rooms.peer().nickname + ", an occupant of muc4 (federated with muc2), among its "
+                        + "occupants. The occupants they saw: " + rooms.outsider().describeOccupants() + "."));
     }
 
     /**
@@ -142,13 +141,14 @@ public class FmucAccessIT extends BaseFmucIT {
 
         // Act
         final String body = prefix + "sent-in-muc2";
+        final Instant sent = Instant.now();
         rooms.member().room.sendMessage(body);
 
         // Assert
         Assertions.assertTrue(rooms.peer().awaitBody(body, DELIVERY_TIMEOUT).isPresent(),
                 "The message sent in muc2 was not seen in muc4, which is federated with it, so the test could not show anything.");
-        Assertions.assertTrue(rooms.outsider().awaitBody(body, ABSENCE_WINDOW).isEmpty(),
-                "A user in muc3 on the second server, a room that no administrator federated with muc2, saw the message that "
+        Assertions.assertTrue(rooms.outsider().awaitBody(body, absenceWindowFrom(sent)).isEmpty(),
+                "A user in muc3 on the second server, a room that muc2 does not list as one that may join it, saw the message that "
                 + rooms.member().nickname + " sent in muc2 on the first server.");
     }
 
@@ -162,13 +162,14 @@ public class FmucAccessIT extends BaseFmucIT {
 
         // Act
         final String body = prefix + "sent-in-muc4";
+        final Instant sent = Instant.now();
         rooms.peer().room.sendMessage(body);
 
         // Assert
         Assertions.assertTrue(rooms.member().awaitBody(body, DELIVERY_TIMEOUT).isPresent(),
                 "The message sent in muc4 was not seen in muc2, which is federated with it, so the test could not show anything.");
-        Assertions.assertTrue(rooms.outsider().awaitBody(body, ABSENCE_WINDOW).isEmpty(),
-                "A user in muc3 on the second server, a room that no administrator federated with muc2, saw the message that "
+        Assertions.assertTrue(rooms.outsider().awaitBody(body, absenceWindowFrom(sent)).isEmpty(),
+                "A user in muc3 on the second server, a room that muc2 does not list as one that may join it, saw the message that "
                 + rooms.peer().nickname + " sent in muc4, through muc2 on the first server.");
     }
 
@@ -182,52 +183,189 @@ public class FmucAccessIT extends BaseFmucIT {
 
         // Act
         final String body = prefix + "sent-in-muc3";
+        final Instant sent = Instant.now();
         rooms.outsider().room.sendMessage(body);
 
         // Assert
         Assertions.assertTrue(rooms.outsider().awaitBody(body, DELIVERY_TIMEOUT).isPresent(),
                 "The sender did not see its own message in muc3, so the test could not show anything.");
-        final boolean memberSaw = rooms.member().awaitBody(body, ABSENCE_WINDOW).isPresent();
-        final boolean peerSaw = rooms.peer().awaitBody(body, Duration.ZERO).isPresent();
+        final boolean memberSaw = rooms.member().awaitBody(body, absenceWindowFrom(sent)).isPresent();
+        final boolean peerSaw = rooms.peer().awaitBody(body, absenceWindowFrom(sent)).isPresent();
         Assertions.assertAll(
                 () -> Assertions.assertFalse(memberSaw, "A user in muc2 on the first server saw the message that "
-                        + rooms.outsider().nickname + " sent in muc3 on the second server, a room that no administrator federated with muc2."),
+                        + rooms.outsider().nickname + " sent in muc3 on the second server, a room that muc2 does not list as one that may join it."),
                 () -> Assertions.assertFalse(peerSaw, "A user in muc4 on the second server saw the message that "
-                        + rooms.outsider().nickname + " sent in muc3, a room that no administrator federated with muc2 or muc4."));
+                        + rooms.outsider().nickname + " sent in muc3, a room that neither muc2 nor muc4 lists as one that may join it."));
     }
+
+    // --- A room on the fake FMUC node that is on no list asks to join muc2 ------------------------------------------
+
+    /**
+     * muc2 answers the request of a room that its list does not name with a rejection (XEP-0289's reject element),
+     * rather than with its occupants, history and subject.
+     */
+    @Test
+    void unlistedRoomOfAnotherNodeIsRejected() throws Exception {
+        // Arrange
+        federate();
+
+        // Act
+        askToJoinAsUnlistedRoom();
+        final Optional<FakeFmucNode.JoinResponse> response = node.awaitJoinResponse(UNLISTED_NODE_ROOM, FEDERATED_ROOM_1, JOIN_RESPONSE_TIMEOUT);
+        logger.info("Observed: muc2 answered the request of {} to join it with {}.", FMUC_UNLISTED_PEER_ROOM, describe(response));
+
+        // Assert
+        Assertions.assertTrue(response.isPresent() && response.get().isRejected(), "A room of another FMUC node, "
+                + FMUC_UNLISTED_PEER_ROOM + ", which muc2's list of the rooms that may join it does not name, asked to join muc2 on "
+                + "the first server, and expected to be rejected, but muc2 answered with " + describe(response) + " within "
+                + JOIN_RESPONSE_TIMEOUT.toSeconds() + " seconds.");
+    }
+
+    /**
+     * muc2 does not send a room that its list does not name the presences of its occupants (those of muc2, and those of
+     * muc4 that muc2 knows of).
+     */
+    @Test
+    void unlistedRoomOfAnotherNodeIsNotSentTheOccupantsOfFederatedRoom() throws Exception {
+        // Arrange
+        final Federated federated = federate();
+
+        // Act
+        final Instant asked = askToJoinAsUnlistedRoom();
+        Thread.sleep(absenceWindowFrom(asked).toMillis());
+        final List<Presence> occupantPresences = node.receivedFrom(FEDERATED_ROOM_1, UNLISTED_NODE_ROOM).stream()
+                .filter(stanza -> stanza instanceof Presence && ((Presence) stanza).getType() == Presence.Type.available)
+                .filter(stanza -> !FakeFmucNode.isRejection(stanza))
+                .map(Presence.class::cast)
+                .toList();
+        logger.info("Observed: muc2 sent {} the presences of {}.", FMUC_UNLISTED_PEER_ROOM, occupantPresences.stream()
+                .map(presence -> presence.getFrom().getResourceOrEmpty().toString()).toList());
+
+        // Assert
+        Assertions.assertTrue(occupantPresences.isEmpty(), "A room of another FMUC node, " + FMUC_UNLISTED_PEER_ROOM + ", which "
+                + "muc2's list of the rooms that may join it does not name, asked to join muc2 on the first server, and was sent the "
+                + "presences of " + occupantPresences.size() + " occupant(s), among them " + federated.first().nickname + " (muc2) and "
+                + federated.second().nickname + " (muc4): " + occupantPresences.stream()
+                .map(presence -> presence.getFrom().getResourceOrEmpty().toString()).toList() + ".");
+    }
+
+    /**
+     * muc2 does not send a room that its list does not name its history: a message sent in muc2 before the room asked
+     * to join is not sent to it.
+     */
+    @Test
+    void unlistedRoomOfAnotherNodeIsNotSentTheHistoryOfFederatedRoom() throws Exception {
+        // Arrange: a message in muc2 before the room asks to join it.
+        final Federated federated = federate();
+        final String earlier = prefix + "sent-in-muc2-before-the-unlisted-room-asked";
+        federated.first().room.sendMessage(earlier);
+        Assertions.assertTrue(federated.second().awaitBody(earlier, DELIVERY_TIMEOUT).isPresent(),
+                "The message sent in muc2 was not seen in muc4, so the test could not show anything.");
+
+        // Act
+        final Instant asked = askToJoinAsUnlistedRoom();
+        final boolean sentHistory = node.await(stanza -> FakeFmucNode.hasBody(stanza, earlier), absenceWindowFrom(asked)).isPresent();
+
+        // Assert
+        Assertions.assertFalse(sentHistory, "A room of another FMUC node, " + FMUC_UNLISTED_PEER_ROOM + ", which muc2's list of "
+                + "the rooms that may join it does not name, asked to join muc2 on the first server, and was sent, as muc2's history, "
+                + "the message that " + federated.first().nickname + " had sent in muc2 before.");
+    }
+
+    /**
+     * muc2 does not send a room that its list does not name the messages sent in muc2 after the room asked to join.
+     */
+    @Test
+    void unlistedRoomOfAnotherNodeIsNotSentLaterMessagesOfFederatedRoom() throws Exception {
+        // Arrange
+        final Federated federated = federate();
+        askToJoinAsUnlistedRoom();
+        node.awaitJoinResponse(UNLISTED_NODE_ROOM, FEDERATED_ROOM_1, JOIN_RESPONSE_TIMEOUT);
+
+        // Act
+        final String later = prefix + "sent-in-muc2-after-the-unlisted-room-asked";
+        final Instant sent = Instant.now();
+        federated.first().room.sendMessage(later);
+        Assertions.assertTrue(federated.second().awaitBody(later, DELIVERY_TIMEOUT).isPresent(),
+                "The message sent in muc2 was not seen in muc4, so the test could not show anything.");
+        final boolean sentLater = node.await(stanza -> FakeFmucNode.hasBody(stanza, later), absenceWindowFrom(sent)).isPresent();
+
+        // Assert
+        Assertions.assertFalse(sentLater, "A room of another FMUC node, " + FMUC_UNLISTED_PEER_ROOM + ", which muc2's list of "
+                + "the rooms that may join it does not name, asked to join muc2 on the first server, and was then sent the message "
+                + "that " + federated.first().nickname + " sent in muc2 afterwards.");
+    }
+
+    // --- Helpers ------------------------------------------------------------------------------------------------
 
     /**
      * Puts a user in muc2 and a user in muc4, waits until messages cross between them in both directions, and then has a
      * user join muc3, which makes muc3 ask muc2 to join it.
      */
     private Rooms joinAll(Consumer<MucEnterConfiguration.Builder> outsiderEnter) throws Exception {
-        final Occupant member = join(XMPP1_PORT, XMPP1_DOMAIN, USER_1, PASSWORD, FEDERATED_ROOM_1, USER_1 + "-" + shortId(),
-                MucEnterConfiguration.Builder::requestNoHistory);
-        final Occupant peer = join(XMPP2_PORT, XMPP2_DOMAIN, USER_4, PASSWORD, FEDERATED_ROOM_2, USER_4 + "-" + shortId(),
-                MucEnterConfiguration.Builder::requestNoHistory);
-        awaitFederation(member, peer);
-        awaitFederation(peer, member);
-        return new Rooms(member, peer, joinOutsider(outsiderEnter));
+        final Federated federated = federate();
+        return new Rooms(federated.first(), federated.second(), joinOutsider(outsiderEnter));
     }
 
     /**
-     * Has a user of the second server join muc3, and waits for muc2 to answer muc3's request to join it.
+     * Has a user of the second server join muc3, and waits until the second server's log shows that muc3 asked muc2 to
+     * join it and received the whole answer.
      */
     private Occupant joinOutsider(Consumer<MucEnterConfiguration.Builder> enter) throws Exception {
+        final List<String> askedBefore = serverLogLinesContaining(XMPP2_DOMAIN, ASKED_TO_JOIN);
+        final List<String> answeredBefore = serverLogLinesContaining(XMPP2_DOMAIN, ANSWER_RECEIVED);
+        final List<String> decidedBefore = serverLogLinesContaining(XMPP1_DOMAIN, JOIN_REQUEST_DECIDED);
         final Occupant outsider = join(XMPP2_PORT, XMPP2_DOMAIN, USER_3, PASSWORD, UNLISTED_ROOM, USER_3 + "-" + shortId(), enter);
-        Thread.sleep(JOIN_SETTLE.toMillis());
-        logger.info("Observed: {} in {} sees the occupants {}.", outsider.nickname, UNLISTED_ROOM, outsider.describeOccupants());
+        final String muc3 = "room: '" + UNLISTED_ROOM + "'";
+        Assertions.assertTrue(awaitNewServerLogLine(XMPP2_DOMAIN, askedBefore, SERVER_LOG_TIMEOUT, ASKED_TO_JOIN, muc3).isPresent(),
+                "The second server did not log that muc3 asked muc2 to join it when " + outsider.nickname + " joined muc3, so the test "
+                + "could not show anything.");
+        Assertions.assertTrue(awaitNewServerLogLine(XMPP2_DOMAIN, answeredBefore, JOIN_RESPONSE_TIMEOUT, ANSWER_RECEIVED, muc3).isPresent(),
+                "The second server did not log, within " + JOIN_RESPONSE_TIMEOUT.toSeconds() + " seconds, that muc3 received muc2's "
+                + "whole answer to its request to join it, so the test could not show anything.");
+        logger.info("Observed: muc3 asked muc2 to join it and received its answer; the first server logged: {}; {} in {} sees the occupants {}.",
+                newServerLogLines(XMPP1_DOMAIN, JOIN_REQUEST_DECIDED, decidedBefore), outsider.nickname, UNLISTED_ROOM,
+                outsider.describeOccupants());
         return outsider;
     }
 
-    private String shortId() {
-        return prefix.substring("fmuc-".length(), "fmuc-".length() + 8);
+    /**
+     * Connects the fake FMUC node and has its room "unlisted" ask to join muc2, with one occupant.
+     *
+     * @return when it asked
+     */
+    private Instant askToJoinAsUnlistedRoom() throws Exception {
+        node = FakeFmucNode.connect(fmucPeerComponentAddress(), FMUC_PEER_COMPONENT_DOMAIN, FMUC_PEER_COMPONENT_SECRET);
+        final Instant asked = Instant.now();
+        node.sendJoin(UNLISTED_NODE_ROOM, FEDERATED_ROOM_1, nodeOccupantNickname(), nodeOccupantAddress(),
+                MUCRole.participant.name(), MUCAffiliation.none.name());
+        return asked;
+    }
+
+    private String nodeOccupantNickname() {
+        return "outsider-" + shortId();
+    }
+
+    private String nodeOccupantAddress() {
+        return "outsider@" + FMUC_PEER_COMPONENT_DOMAIN + "/fake";
+    }
+
+    private static String describe(Optional<FakeFmucNode.JoinResponse> response) {
+        if (response.isEmpty()) {
+            return "nothing (no rejection, and no subject to complete the join)";
+        }
+        if (response.get().isRejected()) {
+            return "a rejection: " + response.get().rejection().toXML();
+        }
+        return "an acceptance: " + response.get().occupants().size() + " occupant presence(s), " + response.get().history().size()
+                + " history message(s) and its subject";
     }
 
     /**
-     * Sets muc3 back to not federated, as the other FMUC tests expect it, whether the test passed or not, once the users
-     * have left. Federation of muc2 and muc4 is then switched off and on again, which clears what each server remembers
-     * of the test (such as muc3 having joined muc2).
+     * Undoes what the test changed, whether it passed or not: the fake node's occupant leaves and the node disconnects,
+     * the users leave, muc3 is set back to not federated, as the other FMUC tests expect it, and federation of muc2 and
+     * muc4 is switched off and on again, which clears what each server remembers of the test (such as an unlisted room
+     * having joined muc2).
      */
     @AfterEach
     void restore() throws Exception {
@@ -235,29 +373,16 @@ public class FmucAccessIT extends BaseFmucIT {
             return;
         }
         final List<Exception> problems = new ArrayList<>();
-        attempt(problems, this::leaveAndDisconnect);
+        attempt(problems, () -> {
+            if (node != null) {
+                node.sendLeave(UNLISTED_NODE_ROOM, FEDERATED_ROOM_1, nodeOccupantNickname(), nodeOccupantAddress());
+                node.close();
+            }
+        });
+        node = null;
+        attempt(problems, this::leaveAll);
         attempt(problems, () -> CONSOLE_2.setRoomFederation(UNLISTED_ROOM, false, null));
-        attempt(problems, () -> CONSOLE_1.setRoomFederation(FEDERATED_ROOM_1, false, FEDERATED_ROOM_2));
-        attempt(problems, () -> CONSOLE_2.setRoomFederation(FEDERATED_ROOM_2, false, null));
-        attempt(problems, () -> CONSOLE_2.setRoomFederation(FEDERATED_ROOM_2, true, null));
-        attempt(problems, () -> CONSOLE_1.setRoomFederation(FEDERATED_ROOM_1, true, FEDERATED_ROOM_2));
-        if (!problems.isEmpty()) {
-            final IllegalStateException failure = new IllegalStateException("Could not restore the rooms after the test.");
-            problems.forEach(failure::addSuppressed);
-            throw failure;
-        }
-    }
-
-    private interface Step {
-        void run() throws Exception;
-    }
-
-    private static void attempt(List<Exception> problems, Step step) {
-        try {
-            step.run();
-        } catch (Exception e) {
-            logger.error("A step of restoring the rooms failed.", e);
-            problems.add(e);
-        }
+        attempt(problems, BaseFmucIT::resetFederation);
+        throwIfAny(problems);
     }
 }

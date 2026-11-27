@@ -6,6 +6,8 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
+import java.time.Duration;
+import java.util.List;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
 
@@ -17,8 +19,10 @@ import static org.igniterealtime.openfire.integration.federation.FederatedTestEn
  *
  * Most tests first put one user in each federated room and wait until messages cross in both directions, so that
  * federation is in place ({@link #federate()}); the user who acts or joins afterwards is a third user. Tests whose
- * names start with "joinerWhoStartsFederation" instead have a user join the room on the first server while that room
- * has no occupants, so that the join itself starts federation.
+ * names start with "joinerWhoStartsFederation" (and the test of what a later joiner receives of the history from before
+ * federation) instead have a user join the room on the first server while that room has no federation, so that the
+ * join itself starts federation; they check both, from muc2's Federation page before the join and from the first
+ * server's log after it, so that a federation left over from an earlier test cannot pass for one that the join started.
  *
  * Each run of a test gives its users nicknames of their own, so that an occupant left behind by an earlier test cannot
  * satisfy, or upset, an assertion. The subject of a room can be changed only by a moderator ({@code canchangesubject}
@@ -46,13 +50,15 @@ public class FmucOccupantsIT extends BaseFmucIT {
     private static final Side FIRST = new Side("the first server", XMPP1_PORT, XMPP1_DOMAIN, FEDERATED_ROOM_1, USER_1, USER_2);
     private static final Side SECOND = new Side("the second server", XMPP2_PORT, XMPP2_DOMAIN, FEDERATED_ROOM_2, USER_4, USER_3);
 
-    /**
-     * One user in each federated room, with federation between the rooms carrying messages in both directions.
-     */
-    private record Federated(Occupant first, Occupant second) {
-        Occupant on(Side side) {
-            return side == FIRST ? first : second;
-        }
+    // What the first server logs, at level DEBUG, when a user's join of muc2 makes muc2 ask muc4 to join it (FMUCHandler).
+    private static final String STARTS_FEDERATION = "Attempting to establish federation by joining '" + FEDERATED_ROOM_2 + "'";
+
+    // Time for muc2 to have no federation after the previous test's users left: muc4 tells muc2 that it has left the
+    // federation once its last occupant from muc2 has left.
+    private static final Duration FEDERATION_ENDED_TIMEOUT = Duration.ofSeconds(10);
+
+    private static Occupant on(Federated federated, Side side) {
+        return side == FIRST ? federated.first() : federated.second();
     }
 
     // --- Occupants joining ---------------------------------------------------------------------------------------
@@ -76,7 +82,7 @@ public class FmucOccupantsIT extends BaseFmucIT {
     private void assertJoinSeen(Side joinSide, Side observerSide) throws Exception {
         // Arrange
         final Federated federated = federate();
-        final Occupant observer = federated.on(observerSide);
+        final Occupant observer = on(federated, observerSide);
 
         // Act
         final Occupant joiner = joinUser(joinSide, joinSide.otherUser());
@@ -109,7 +115,7 @@ public class FmucOccupantsIT extends BaseFmucIT {
     private void assertLeaveSeen(Side leaveSide, Side observerSide) throws Exception {
         // Arrange
         final Federated federated = federate();
-        final Occupant observer = federated.on(observerSide);
+        final Occupant observer = on(federated, observerSide);
         final Occupant leaver = joinUser(leaveSide, leaveSide.otherUser());
         Assertions.assertTrue(observer.awaitOccupant(leaver.nickname, true, DELIVERY_TIMEOUT),
                 "A user in " + observerSide.where() + " never saw " + leaver.nickname + " join " + leaveSide.where()
@@ -149,7 +155,7 @@ public class FmucOccupantsIT extends BaseFmucIT {
     private void assertLateJoinerSeesOccupant(Side joinSide, Side otherSide) throws Exception {
         // Arrange
         final Federated federated = federate();
-        final Occupant present = federated.on(otherSide);
+        final Occupant present = on(federated, otherSide);
 
         // Act
         final Occupant joiner = joinUser(joinSide, joinSide.otherUser());
@@ -171,7 +177,7 @@ public class FmucOccupantsIT extends BaseFmucIT {
         final Occupant present = joinUser(SECOND, SECOND.anchorUser());
 
         // Act
-        final Occupant joiner = joinUser(FIRST, FIRST.anchorUser());
+        final Occupant joiner = joinStartingFederation(false);
 
         // Assert
         Assertions.assertTrue(joiner.awaitOccupant(present.nickname, true, FEDERATION_TIMEOUT),
@@ -190,7 +196,7 @@ public class FmucOccupantsIT extends BaseFmucIT {
         final Occupant present = joinUser(SECOND, SECOND.anchorUser());
 
         // Act
-        final Occupant joiner = joinUser(FIRST, FIRST.anchorUser());
+        final Occupant joiner = joinStartingFederation(false);
 
         // Assert
         Assertions.assertTrue(present.awaitOccupant(joiner.nickname, true, FEDERATION_TIMEOUT),
@@ -222,8 +228,8 @@ public class FmucOccupantsIT extends BaseFmucIT {
     private void assertStatusChangeSeen(Side changeSide, Side observerSide) throws Exception {
         // Arrange
         final Federated federated = federate();
-        final Occupant changer = federated.on(changeSide);
-        final Occupant observer = federated.on(observerSide);
+        final Occupant changer = on(federated, changeSide);
+        final Occupant observer = on(federated, observerSide);
         final String status = prefix + "away";
 
         // Act
@@ -261,7 +267,7 @@ public class FmucOccupantsIT extends BaseFmucIT {
     private void assertJoinAwaySeen(Side joinSide, Side observerSide) throws Exception {
         // Arrange
         final Federated federated = federate();
-        final Occupant observer = federated.on(observerSide);
+        final Occupant observer = on(federated, observerSide);
         final String status = prefix + "away-on-joining";
 
         // Act
@@ -368,7 +374,7 @@ public class FmucOccupantsIT extends BaseFmucIT {
         changeSubject(moderator, SECOND, subject);
 
         // Act
-        final Occupant joiner = joinUser(FIRST, FIRST.anchorUser());
+        final Occupant joiner = joinStartingFederation(false);
 
         // Assert
         Assertions.assertTrue(joiner.awaitSubject(subject, FEDERATION_TIMEOUT),
@@ -400,8 +406,8 @@ public class FmucOccupantsIT extends BaseFmucIT {
     private void assertLateJoinerReceivesHistory(Side sendSide, Side joinSide) throws Exception {
         // Arrange
         final Federated federated = federate();
-        final Occupant sender = federated.on(sendSide);
-        final Occupant receiver = federated.on(joinSide);
+        final Occupant sender = on(federated, sendSide);
+        final Occupant receiver = on(federated, joinSide);
         final String body = prefix + "history";
         sender.room.sendMessage(body);
         Assertions.assertTrue(receiver.awaitBody(body, DELIVERY_TIMEOUT).isPresent(),
@@ -421,7 +427,13 @@ public class FmucOccupantsIT extends BaseFmucIT {
 
     /**
      * A user whose join of an empty muc2 on the first server starts federation, asking for history, receives a message
-     * that was sent in muc4 on the second server before federation was in place.
+     * that was sent in muc4 on the second server before federation was in place (as history, or live once federation is
+     * in place).
+     *
+     * XEP-0289 shows the joined room's history reaching the joining user in its example, but leaves undefined whether a
+     * joining room in master-master mode must hold back the user's join until that history has arrived. Expecting it
+     * here is a choice of these tests, which the project has yet to confirm; the test that a later joiner receives that
+     * history (laterJoinerOnFirstServerReceivesHistoryThatSecondServerHadBeforeFederation) does not depend on it.
      */
     @Test
     void joinerWhoStartsFederationOnFirstServerReceivesHistoryOfSecondServer() throws Exception {
@@ -433,7 +445,7 @@ public class FmucOccupantsIT extends BaseFmucIT {
                 "The sender did not see their own message in " + SECOND.where() + ", so the test could not show anything.");
 
         // Act
-        final Occupant joiner = joinWithHistory(FIRST, FIRST.anchorUser());
+        final Occupant joiner = joinStartingFederation(true);
 
         // Assert
         Assertions.assertTrue(joiner.awaitBody(body, FEDERATION_TIMEOUT).isPresent(),
@@ -443,17 +455,56 @@ public class FmucOccupantsIT extends BaseFmucIT {
                 + joiner.received.size() + " messages.");
     }
 
+    /**
+     * A message sent in muc4 on the second server before federation started reaches muc2 on the first server in the
+     * answer that muc4 sends to muc2's request to join it (XEP-0289's join response carries the joined room's history),
+     * so a user who joins muc2 later, asking for history, receives it. The user whose join started federation is the
+     * first user; the user who asks for history is a second user, who joins once federation is in place, so the test
+     * shows whether muc2 keeps the history it was sent, whatever it did for the first user.
+     */
+    @Test
+    void laterJoinerOnFirstServerReceivesHistoryThatSecondServerHadBeforeFederation() throws Exception {
+        // Arrange: a message in muc4 before federation, then a join of muc2 that starts federation.
+        final Occupant sender = joinUser(SECOND, SECOND.anchorUser());
+        final String body = prefix + "sent-before-federation";
+        sender.room.sendMessage(body);
+        Assertions.assertTrue(sender.awaitBody(body, DELIVERY_TIMEOUT).isPresent(),
+                "The sender did not see their own message in " + SECOND.where() + ", so the test could not show anything.");
+        final Occupant first = joinStartingFederation(false);
+        awaitFederation(sender, first);
+        awaitFederation(first, sender);
+
+        // Act
+        final Occupant later = joinWithHistory(FIRST, FIRST.otherUser());
+
+        // Assert
+        Assertions.assertTrue(later.awaitBody(body, DELIVERY_TIMEOUT).isPresent(),
+                "A user who joined " + FIRST.where() + " once federation was in place, asking for the last " + HISTORY_STANZAS
+                + " messages, expected to receive, as history, a message sent in " + SECOND.where() + " before federation "
+                + "started (which muc4 sends muc2 when muc2 joins it), but did not within " + DELIVERY_TIMEOUT.toSeconds()
+                + " seconds. They received " + later.received.size() + " messages.");
+    }
+
     // --- Helpers -------------------------------------------------------------------------------------------------
 
     /**
-     * Puts one user in each federated room, and waits until messages cross between the rooms in both directions.
+     * Has the first server's user join muc2 while muc2 has no federation, so that the join starts it, and checks both:
+     * that muc2's Federation page shows no federation before the join (waiting a little for the previous test's to end),
+     * and that the first server's log shows, after it, that this user's join made muc2 ask muc4 to join it.
+     *
+     * @param withHistory whether the user asks for the room's history
      */
-    private Federated federate() throws Exception {
-        final Occupant first = joinUser(FIRST, FIRST.anchorUser());
-        final Occupant second = joinUser(SECOND, SECOND.anchorUser());
-        awaitFederation(first, second);
-        awaitFederation(second, first);
-        return new Federated(first, second);
+    private Occupant joinStartingFederation(boolean withHistory) throws Exception {
+        Assertions.assertTrue(awaitNoOngoingFederation(CONSOLE_1, FEDERATED_ROOM_1, FEDERATION_ENDED_TIMEOUT),
+                "muc2 on the first server still had federation in progress or established before the join (its Federation page: "
+                + CONSOLE_1.roomFederationText(FEDERATED_ROOM_1) + "), so the test could not show what a join that starts federation does.");
+        final List<String> before = serverLogLinesContaining(XMPP1_DOMAIN, STARTS_FEDERATION);
+        final Occupant joiner = withHistory ? joinWithHistory(FIRST, FIRST.anchorUser()) : joinUser(FIRST, FIRST.anchorUser());
+        Assertions.assertTrue(awaitNewServerLogLine(XMPP1_DOMAIN, before, SERVER_LOG_TIMEOUT, STARTS_FEDERATION,
+                        "(as '" + FEDERATED_ROOM_1 + "/" + joiner.nickname + "')").isPresent(),
+                "The first server did not log that the join of " + joiner.nickname + " made muc2 ask muc4 to join it, so the test could "
+                + "not show what a join that starts federation does.");
+        return joiner;
     }
 
     private Occupant joinUser(Side side, String user) throws Exception {
