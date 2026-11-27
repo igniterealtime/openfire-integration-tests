@@ -76,6 +76,10 @@ public class FakeFmucNode implements AutoCloseable {
     // Time for the server to open its stream, and to accept the handshake.
     private static final Duration HANDSHAKE_TIMEOUT = Duration.ofSeconds(20);
 
+    // How long nothing more must arrive from the joined room after a subject message, for the answer to a request to
+    // join to be complete. The room sends the whole answer at once, within milliseconds.
+    private static final Duration JOIN_RESPONSE_QUIET = Duration.ofSeconds(1);
+
     private final String domain;
     private final Socket socket;
     private final Writer writer;
@@ -195,8 +199,28 @@ public class FakeFmucNode implements AutoCloseable {
     }
 
     /**
-     * Waits until the joined room has answered the request to join it, with a subject (which completes the join) or a
-     * rejection, as OutboundJoinProgress does, and returns what it sent until then.
+     * Sends a group chat message that changes the subject of the joined room, as Openfire's
+     * FMUCHandler.doPropagateOutbound does for a subject change by an occupant.
+     *
+     * @param room        the name of the node's room
+     * @param joinedRoom  the address of the joined room
+     * @param nickname    the nickname that the change is sent from
+     * @param userAddress the real address of the occupant, which the stanza claims in its fmuc element
+     * @param subject     the new subject
+     */
+    public void sendSubject(final String room, final String joinedRoom, final String nickname, final String userAddress,
+                            final String subject) throws IOException {
+        write("<message type='groupchat' id='" + UUID.randomUUID() + "' from='" + escape(room(room) + "/" + nickname) + "' to='"
+                + escape(joinedRoom + "/" + nickname) + "'><subject>" + escape(subject) + "</subject>" + fmuc(userAddress) + "</message>");
+    }
+
+    /**
+     * Waits until the joined room has answered the request to join it, with a rejection, or with its occupants, its
+     * history and its subject, and returns what it sent.
+     *
+     * The joined room sends its subject last. Its history can hold earlier subject changes too, so a subject message
+     * ends the answer only once nothing more has arrived from the room for {@link #JOIN_RESPONSE_QUIET}; the subject is
+     * the last subject message, and the history is every message before it.
      *
      * @param room       the name of the node's room
      * @param joinedRoom the address of the joined room
@@ -204,23 +228,34 @@ public class FakeFmucNode implements AutoCloseable {
      */
     public Optional<JoinResponse> awaitJoinResponse(final String room, final String joinedRoom, final Duration timeout) throws InterruptedException {
         final Instant deadline = Instant.now().plus(timeout);
+        int seen = -1;
+        Instant lastChange = Instant.now();
         while (Instant.now().isBefore(deadline)) {
             final List<Stanza> fromRoom = receivedFrom(joinedRoom, room);
+            if (fromRoom.size() != seen) {
+                seen = fromRoom.size();
+                lastChange = Instant.now();
+            }
             final List<Presence> occupants = new ArrayList<>();
-            final List<Message> history = new ArrayList<>();
+            final List<Message> messages = new ArrayList<>();
+            int lastSubject = -1;
             for (final Stanza stanza : fromRoom) {
                 if (stanza instanceof Presence presence) {
                     if (hasFmucChild(presence, "reject")) {
-                        return Optional.of(new JoinResponse(occupants, history, null, presence));
+                        return Optional.of(new JoinResponse(occupants, messages, null, presence));
                     }
                     occupants.add(presence);
                 } else if (stanza instanceof Message message) {
                     if (message.toXML().toString().contains("<subject")) {
-                        return Optional.of(new JoinResponse(occupants, history, message, null));
+                        lastSubject = messages.size();
                     }
-                    history.add(message);
+                    messages.add(message);
                 }
             }
+            if (lastSubject >= 0 && Duration.between(lastChange, Instant.now()).compareTo(JOIN_RESPONSE_QUIET) >= 0) {
+                return Optional.of(new JoinResponse(occupants, List.copyOf(messages.subList(0, lastSubject)), messages.get(lastSubject), null));
+            }
+            // Fine enough not to add noticeably to the wait, coarse enough not to load the test machine.
             Thread.sleep(100);
         }
         return Optional.empty();
@@ -243,6 +278,7 @@ public class FakeFmucNode implements AutoCloseable {
             if (!Instant.now().isBefore(deadline)) {
                 return Optional.empty();
             }
+            // Fine enough not to add noticeably to the wait, coarse enough not to load the test machine.
             Thread.sleep(100);
         }
     }
@@ -286,6 +322,14 @@ public class FakeFmucNode implements AutoCloseable {
      */
     public static boolean hasBody(final Stanza stanza, final String body) {
         return stanza instanceof Message && stanza.toXML().toString().matches("(?s).*<body[^>]*>" + java.util.regex.Pattern.quote(escape(body)) + "</body>.*");
+    }
+
+    /**
+     * Whether a stanza that the node received is a joined room's rejection of a request to join it (a presence whose
+     * fmuc element holds a reject element).
+     */
+    public static boolean isRejection(final Stanza stanza) {
+        return stanza instanceof Presence && hasFmucChild(stanza, "reject");
     }
 
     private static boolean hasFmucChild(final Stanza stanza, final String child) {

@@ -51,18 +51,27 @@ import java.util.stream.Stream;
  * {@link #restoreRelay()}), or hold back everything it relays without closing anything, a silent network failure
  * ({@link #holdRelayed()}, {@link #releaseRelayed()}).
  *
- * A test can also stop or kill one server and start it again ({@link #stopServer(String)}, {@link #killServer(String)},
- * {@link #startServer(String)}): its container is stopped (or killed) and started, so that it keeps its database and
- * its files.
+ * A test can also stop one server, or kill its process, and start it again ({@link #stopServer(String)},
+ * {@link #killServer(String)}, {@link #startServer(String)}): its container is stopped (or killed) and started, so that
+ * it keeps its database and its files.
  *
  * When the system property {@value #FMUC_PROPERTY} is {@code true}, both servers have FMUC (XEP-0289, federated MUC)
- * enabled, and room {@code muc2} on the first server is federated with room {@code muc4} on the second. Rooms
- * {@code muc1} and {@code muc3} are not federated. The plugins in the directory that
- * {@value #FMUC_PLUGIN_DIRECTORY_PROPERTY} names are then installed on both servers.
+ * enabled, and room {@code muc2} on the first server is federated with room {@code muc4} on the second. Each of the
+ * two lists the rooms that may join it: {@code muc4} lists {@code muc2}, and {@code muc2} lists only a room on the
+ * fake FMUC node of the tests ({@link #FMUC_PERMITTED_PEER_ROOM}). Rooms {@code muc1} and {@code muc3} are not
+ * federated. The plugins in the directory that {@value #FMUC_PLUGIN_DIRECTORY_PROPERTY} names are then installed on
+ * both servers.
  */
 public class FederatedTestEnvironment {
     private static final Logger logger = LoggerFactory.getLogger(FederatedTestEnvironment.class);
+    // Whether the environment is ready for the tests: running, and, for the FMUC tests, with their plugins installed.
     private static boolean initialized = false;
+
+    // Whether the containers of the environment have been started (and so need to be stopped).
+    private static boolean running = false;
+
+    // Why the plugins that the FMUC tests need could not be installed, if they could not.
+    private static Exception pluginInstallationFailure;
 
     /**
      * The system property that selects how the servers authenticate to each other: {@code dialback} or
@@ -153,9 +162,35 @@ public class FederatedTestEnvironment {
     public static final String UNFEDERATED_ROOM_1 = "muc1@" + CONFERENCE_SUBDOMAIN + FederatedTestEnvironment.XMPP1_DOMAIN;
     public static final String UNFEDERATED_ROOM_2 = "muc3@" + CONFERENCE_SUBDOMAIN + FederatedTestEnvironment.XMPP2_DOMAIN;
 
+    /**
+     * The address of the room on the fake FMUC node ({@link #FMUC_PEER_COMPONENT_DOMAIN}) that may join muc2: fmuc.sql
+     * lists it, and only it, as a room that may join muc2 (fmucInboundNodes), so that the tests of what a joining room
+     * can do are made with a room that muc2 permits.
+     */
+    public static final String FMUC_PERMITTED_PEER_ROOM = "permitted@" + FMUC_PEER_COMPONENT_DOMAIN;
+
+    /**
+     * The address of a room on the fake FMUC node that no list names, so that the tests of which rooms may join can
+     * make it ask to join.
+     */
+    public static final String FMUC_UNLISTED_PEER_ROOM = "unlisted@" + FMUC_PEER_COMPONENT_DOMAIN;
+
+    // The names of the plugins that installFmucPlugins() installed (file names without ".jar"), which a server that is
+    // started again must load again.
+    private static List<String> installedPlugins = List.of();
+
+    // How many times each server's log had reported loading each installed plugin when the server was stopped or killed,
+    // by service, so that startServer() can wait until it has loaded each of them once more.
+    private static final Map<String, Map<String, Integer>> pluginLoadsWhenStopped = new java.util.HashMap<>();
+
     // The containers of the federated environment, as Docker Compose names them, and the services they run.
     private static final String COMPOSE_PROJECT = "openfire";
     private static final Map<String, String> SERVICES = Map.of(FederatedTestEnvironment.XMPP1_DOMAIN, "xmpp1", FederatedTestEnvironment.XMPP2_DOMAIN, "xmpp2");
+
+    // The database service of each server, and how to log in to it (as the compose file of the environment sets it up).
+    private static final Map<String, String> DATABASES = Map.of(FederatedTestEnvironment.XMPP1_DOMAIN, "db1", FederatedTestEnvironment.XMPP2_DOMAIN, "db2");
+    private static final String DATABASE_USER = "openfire";
+    private static final String DATABASE_NAME = "openfire";
 
     // The relay: a Toxiproxy container, which joins the network of the federated environment under the name RELAY_HOST.
     // It has a proxy for each server, named after the server's domain, which leads to that server's port 5269. Each
@@ -242,25 +277,39 @@ public class FederatedTestEnvironment {
      * @throws Exception if environment setup fails
      */
     public static synchronized void start() throws Exception {
+        if (pluginInstallationFailure != null) {
+            throw new IllegalStateException("The plugins that the FMUC tests need could not be installed when the environment "
+                    + "started, so the FMUC tests cannot run.", pluginInstallationFailure);
+        }
         if (!initialized) {
-            setupSqlOverlay();
-            startFederatedEnvironment();
-            if (isRelay()) {
-                startRelay();
-            }
-            waitForFederatedEnvironment();
-            initialized = true;
-            // Register shutdown hook to ensure cleanup happens even if tests fail
-            Runtime.getRuntime().addShutdownHook(new Thread(() -> {
-                try {
-                    stop();
-                } catch (Exception e) {
-                    logger.error("Error during environment cleanup", e);
+            if (!running) {
+                setupSqlOverlay();
+                startFederatedEnvironment();
+                if (isRelay()) {
+                    startRelay();
                 }
-            }));
-            if (isFmuc()) {
-                installFmucPlugins();
+                waitForFederatedEnvironment();
+                running = true;
+                // Register shutdown hook to ensure cleanup happens even if tests fail
+                Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+                    try {
+                        stop();
+                    } catch (Exception e) {
+                        logger.error("Error during environment cleanup", e);
+                    }
+                }));
             }
+            if (isFmuc()) {
+                // The environment is not ready for the FMUC tests until both servers have loaded the plugins; if they
+                // cannot, every later start fails with the reason, rather than running the tests without them.
+                try {
+                    installFmucPlugins();
+                } catch (Exception e) {
+                    pluginInstallationFailure = e;
+                    throw e;
+                }
+            }
+            initialized = true;
         }
     }
 
@@ -278,12 +327,13 @@ public class FederatedTestEnvironment {
      * @throws Exception if environment cleanup fails
      */
     public static synchronized void stop() throws Exception {
-        if (initialized) {
+        if (running) {
             exportLogs();
             cleanupSqlOverlay();
             removeRelay();
             stopFederatedEnvironment();
             removeDataDirectory();
+            running = false;
             initialized = false;
         }
     }
@@ -437,20 +487,27 @@ public class FederatedTestEnvironment {
      *
      * The plugins are copied into the containers, rather than into the plugin directory of the federated environment,
      * so that the openfire-docker-compose submodule is left as it is. Openfire finds a new plugin in its plugin
-     * directory while it runs, and loads it. Does nothing when the property is not set.
+     * directory while it runs, and loads it. The FMUC tests need these plugins, so a missing property or an empty
+     * directory is an error.
      *
      * @throws IOException if the directory cannot be read, or a docker command cannot be run
      * @throws InterruptedException if the thread is interrupted while waiting
-     * @throws IllegalStateException if a server does not load a plugin in time
+     * @throws IllegalStateException if the directory is not named or holds no plugin, or a server does not load a plugin
+     * in time
      */
     private static void installFmucPlugins() throws IOException, InterruptedException {
         final String directory = System.getProperty(FMUC_PLUGIN_DIRECTORY_PROPERTY);
         if (directory == null || directory.isBlank()) {
-            return;
+            throw new IllegalStateException("The FMUC tests need the plugins that the Maven profile fmuc copies, but "
+                    + FMUC_PLUGIN_DIRECTORY_PROPERTY + " is not set. Run them with ./mvnw verify -Pfmuc.");
         }
         final List<Path> plugins;
         try (Stream<Path> files = Files.list(Path.of(directory))) {
             plugins = files.filter(file -> file.getFileName().toString().endsWith(".jar")).sorted().toList();
+        }
+        if (plugins.isEmpty()) {
+            throw new IllegalStateException("The FMUC tests need the plugins that the Maven profile fmuc copies, but "
+                    + directory + " (" + FMUC_PLUGIN_DIRECTORY_PROPERTY + ") holds none.");
         }
         for (final Path plugin : plugins) {
             for (final String service : SERVICES.values()) {
@@ -458,23 +515,63 @@ public class FederatedTestEnvironment {
                 docker(true, "cp", plugin.toAbsolutePath().toString(), container(service) + ":" + CONTAINER_PLUGIN_DIRECTORY + plugin.getFileName());
             }
         }
+        installedPlugins = plugins.stream().map(plugin -> plugin.getFileName().toString().replaceFirst("\\.jar$", "")).toList();
         final Instant deadline = Instant.now().plus(PLUGIN_LOAD_WAIT);
-        for (final Path plugin : plugins) {
-            final String name = plugin.getFileName().toString().replaceFirst("\\.jar$", "");
+        for (final String name : installedPlugins) {
             for (final String service : SERVICES.values()) {
-                System.out.print("Waiting for " + service + " to load plugin " + name + "...");
-                // The server logs "Successfully loaded plugin 'name'." or "Successfully loaded plugin 'name-version'."
-                final String loaded = "Successfully loaded plugin '" + name;
-                while (!docker(false, "exec", container(service), "grep", "-c", loaded, CONTAINER_LOG).matches("[1-9][0-9]*")) {
-                    if (Instant.now().isAfter(deadline)) {
-                        throw new IllegalStateException("Timed out waiting for " + service + " to load plugin " + name);
-                    }
-                    Thread.sleep(1_000);
-                    System.out.print(".");
-                }
-                System.out.println(" loaded.");
+                awaitPluginLoads(service, name, 1, deadline);
             }
         }
+    }
+
+    /**
+     * Waits until a server's log reports that it has loaded a plugin at least a number of times: once after the plugin
+     * was installed, and once more after each start of the server since then.
+     *
+     * @throws IllegalStateException if it has not by the deadline
+     */
+    private static void awaitPluginLoads(final String service, final String name, final int times, final Instant deadline) throws IOException, InterruptedException {
+        System.out.print("Waiting for " + service + " to load plugin " + name + "...");
+        while (pluginLoads(service, name) < times) {
+            if (Instant.now().isAfter(deadline)) {
+                throw new IllegalStateException("Timed out waiting for " + service + " to load plugin " + name);
+            }
+            Thread.sleep(1_000);
+            System.out.print(".");
+        }
+        System.out.println(" loaded.");
+    }
+
+    /**
+     * How many times a server's log reports that it has loaded a plugin. The server logs "Successfully loaded plugin
+     * 'name'." or "Successfully loaded plugin 'name-version'." each time it loads it, also when it starts again.
+     */
+    private static int pluginLoads(final String service, final String name) throws IOException, InterruptedException {
+        final String count = docker(false, "exec", container(service), "grep", "-c", "Successfully loaded plugin '" + name, CONTAINER_LOG);
+        return count.matches("[0-9]+") ? Integer.parseInt(count) : 0;
+    }
+
+    /**
+     * Reads, from a server's database, the list of rooms that may join one of its rooms in FMUC (column
+     * fmucInboundNodes of ofMucRoom), as Openfire stores it: the addresses, one per line; an empty string for none; or
+     * null, which Openfire reads as "every room may join".
+     *
+     * @param domain the domain of the server
+     * @param room   the name of the room (its node part)
+     * @return the stored value, or null if it is null
+     * @throws IllegalStateException if the room does not exist
+     */
+    public static String fmucInboundNodes(final String domain, final String room) throws IOException, InterruptedException {
+        // Each row starts with a marker, so that a row with an empty list is told apart from no row at all.
+        final String row = "row:";
+        final String nullValue = "(null)";
+        final String output = docker(true, "exec", container(DATABASES.get(domain)), "psql", "-U", DATABASE_USER, "-d", DATABASE_NAME,
+                "-tAc", "SELECT '" + row + "' || COALESCE(fmucInboundNodes, '" + nullValue + "') FROM ofMucRoom WHERE name = '" + room + "'");
+        if (!output.startsWith(row)) {
+            throw new IllegalStateException("Room " + room + " was not found in the database of " + domain + ": " + output);
+        }
+        final String value = output.substring(row.length());
+        return nullValue.equals(value) ? null : value;
     }
 
     /**
@@ -542,10 +639,12 @@ public class FederatedTestEnvironment {
      * servers, without closing any connection, until {@link #releaseRelayed()}: a silent network failure. Nothing gets
      * through, and neither server is told.
      *
-     * This uses Toxiproxy's latency toxic (Toxiproxy 2.12.0, toxics/latency.go), with a latency far longer than any test,
-     * on both directions of each server's proxy. The relay goes on reading what each server sends, so each server's TCP
-     * stack sees its data acknowledged and its writes succeed, and holds the data in order instead of passing it on. A
-     * connection that a server opens during the failure is accepted by the relay and connected to the other server, and
+     * This uses Toxiproxy's latency toxic, with a latency far longer than any test, on both directions of each server's
+     * proxy. The relay accepts what each server sends and holds it in order instead of passing it on: it takes in what
+     * the toxic holds, and what arrives after that waits in the relay's socket buffers, so each server's writes succeed
+     * for as long as those buffers have room. That is ample for the few stanzas of these tests; a busy room could fill
+     * them, after which a server's writes would block, as they would on a real network whose peer stopped acknowledging.
+     * A connection that a server opens during the failure is accepted by the relay and connected to the other server, and
      * what either side sends on it is held too. A server that closes a connection during the failure (an orderly close)
      * is seen by the other server only once what was held before it has been passed on.
      *
@@ -679,13 +778,16 @@ public class FederatedTestEnvironment {
      */
     public static void stopServer(final String domain) throws IOException, InterruptedException {
         logger.info("Stopping the server of {}...", domain);
+        recordPluginLoads(domain);
         docker(true, "stop", container(SERVICES.get(domain)));
     }
 
     /**
-     * Kills a server, as a crash or a power cut would: its container is killed (a SIGKILL, so Openfire does not shut
-     * down and sends nothing), and keeps its files; the server's database keeps running. The operating system closes
-     * the server's TCP connections as the process ends, so the other server and the relay see them close.
+     * Kills a server's process, as a crash of the process would: its container is killed (a SIGKILL, so Openfire does
+     * not shut down and sends nothing), and keeps its files; the server's database keeps running. The operating system
+     * still closes the server's TCP connections as the process ends, so the other server and the relay see them close
+     * at once. A failure of the whole host, which closes nothing, is a kill during a silent network failure
+     * ({@link #holdRelayed()}).
      *
      * @param domain the domain of the server
      * @throws IOException if the docker command cannot be run
@@ -693,21 +795,37 @@ public class FederatedTestEnvironment {
      */
     public static void killServer(final String domain) throws IOException, InterruptedException {
         logger.info("Killing the server of {}...", domain);
+        recordPluginLoads(domain);
         docker(true, "kill", container(SERVICES.get(domain)));
     }
 
     /**
-     * Starts a server that {@link #stopServer(String)} stopped or {@link #killServer(String)} killed, and waits until it accepts client connections, which
-     * is what the image's health check tests. The health check itself runs only once a minute, so it is run here
-     * directly, every second. Does nothing but wait when the server is already running.
+     * Records how many times the server's log has reported loading each installed plugin, before the server goes down,
+     * so that {@link #startServer(String)} can wait until it has loaded them again.
+     */
+    private static void recordPluginLoads(final String domain) throws IOException, InterruptedException {
+        final String service = SERVICES.get(domain);
+        final Map<String, Integer> loads = new java.util.HashMap<>();
+        for (final String plugin : installedPlugins) {
+            loads.put(plugin, pluginLoads(service, plugin));
+        }
+        pluginLoadsWhenStopped.put(service, loads);
+    }
+
+    /**
+     * Starts a server that {@link #stopServer(String)} stopped or {@link #killServer(String)} killed, and waits until it
+     * accepts client connections, which is what the image's health check tests, and has loaded the installed plugins
+     * again. The health check itself runs only once a minute, so it is run here directly, every second. Does nothing but
+     * wait when the server is already running.
      *
      * @param domain the domain of the server
      * @throws IOException if the docker command cannot be run
      * @throws InterruptedException if the thread is interrupted while waiting
-     * @throws IllegalStateException if the server does not accept client connections in time
+     * @throws IllegalStateException if the server does not accept client connections, or load the plugins, in time
      */
     public static void startServer(final String domain) throws IOException, InterruptedException {
-        final String container = container(SERVICES.get(domain));
+        final String service = SERVICES.get(domain);
+        final String container = container(service);
         if (!isServerRunning(domain)) {
             logger.info("Starting the server of {}...", domain);
             docker(true, "start", container);
@@ -720,13 +838,21 @@ public class FederatedTestEnvironment {
             process.getInputStream().readAllBytes();
             if (process.waitFor() == 0) {
                 System.out.println(" accepting.");
-                return;
+                break;
             }
             if (Instant.now().isAfter(deadline)) {
                 throw new IllegalStateException("Timed out waiting for " + container + " to accept client connections");
             }
             Thread.sleep(1_000);
             System.out.print(".");
+        }
+        final Map<String, Integer> loadsWhenStopped = pluginLoadsWhenStopped.get(service);
+        if (loadsWhenStopped != null) {
+            final Instant pluginDeadline = Instant.now().plus(PLUGIN_LOAD_WAIT);
+            for (final Map.Entry<String, Integer> plugin : loadsWhenStopped.entrySet()) {
+                awaitPluginLoads(service, plugin.getKey(), plugin.getValue() + 1, pluginDeadline);
+            }
+            pluginLoadsWhenStopped.remove(service);
         }
     }
 

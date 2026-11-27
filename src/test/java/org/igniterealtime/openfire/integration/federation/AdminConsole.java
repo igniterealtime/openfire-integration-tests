@@ -27,8 +27,8 @@ import java.util.stream.Collectors;
  * hands out.
  *
  * Used by the FMUC tests to change the federation settings of a room (its Federation page) and a system property (the
- * System Properties page). Each server has its own instance: the consoles of both servers are on localhost, so they
- * would otherwise share cookies.
+ * System Properties page), and to read what a room's Federation and Occupants pages show. Each server has its own
+ * instance: the consoles of both servers are on localhost, so they would otherwise share cookies.
  *
  * A session that the server no longer knows, such as after the server was restarted, is replaced by logging in again.
  */
@@ -125,6 +125,21 @@ public class AdminConsole {
                 .replace("&#64;", "@")
                 .replaceAll("\\s+", " ")
                 .trim();
+    }
+
+    /**
+     * How many occupants of a room have a nickname, as the room's Occupants page lists them (one row per occupant that
+     * the server holds, with the occupant's nickname in a cell of its own). Unlike a client, which keeps one entry per
+     * nickname, this shows whether the server holds the same nickname twice.
+     */
+    public int occupantsWithNickname(final String room, final String nickname) throws IOException, InterruptedException {
+        final String html = get("muc-room-occupants.jsp?roomJID=" + encode(room));
+        final Matcher cell = Pattern.compile("<td>\\s*" + Pattern.quote(nickname) + "\\s*</td>").matcher(html);
+        int count = 0;
+        while (cell.find()) {
+            count++;
+        }
+        return count;
     }
 
     /**
