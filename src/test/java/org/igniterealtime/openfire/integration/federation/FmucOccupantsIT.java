@@ -2,6 +2,7 @@ package org.igniterealtime.openfire.integration.federation;
 
 import org.jivesoftware.smack.packet.Presence;
 import org.jivesoftware.smackx.muc.MucEnterConfiguration;
+import org.jivesoftware.smackx.muc.packet.MUCUser;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
@@ -77,6 +78,66 @@ public class FmucOccupantsIT extends BaseFmucIT {
     @Test
     void occupantJoiningOnSecondServerIsSeenOnFirstServer() throws Exception {
         assertJoinSeen(SECOND, FIRST);
+    }
+
+    /**
+     * muc2 and muc4 hide the real addresses of their occupants from ordinary participants (they are semi-anonymous). A
+     * user in muc4 on the second server, who is an ordinary participant, is not shown the real address of a user who
+     * joined muc2 on the first.
+     */
+    @Test
+    void realAddressOfOccupantOfFirstServerIsNotShownToParticipantOnSecondServer() throws Exception {
+        assertRealAddressNotShown(FIRST, SECOND);
+    }
+
+    /**
+     * As {@link #realAddressOfOccupantOfFirstServerIsNotShownToParticipantOnSecondServer()}, from the second server to
+     * the first.
+     */
+    @Test
+    void realAddressOfOccupantOfSecondServerIsNotShownToParticipantOnFirstServer() throws Exception {
+        assertRealAddressNotShown(SECOND, FIRST);
+    }
+
+    private void assertRealAddressNotShown(Side joinSide, Side observerSide) throws Exception {
+        // Arrange
+        final Federated federated = federate();
+        final Occupant observer = on(federated, observerSide);
+        final Occupant ownSide = on(federated, joinSide);
+
+        // Act
+        final Occupant joiner = joinUser(joinSide, joinSide.otherUser());
+        Assertions.assertTrue(observer.awaitOccupant(joiner.nickname, true, DELIVERY_TIMEOUT),
+                "A user in " + observerSide.where() + " did not see " + joiner.nickname + ", who joined " + joinSide.where()
+                + ", so the test could not show what they are told about that user.");
+        Assertions.assertTrue(ownSide.awaitOccupant(joiner.nickname, true, DELIVERY_TIMEOUT),
+                "A user in " + joinSide.where() + " did not see " + joiner.nickname + " join their own room, so the test could not "
+                + "show that the room hides addresses.");
+
+        // Assert: the room that the user joined hides the address from an ordinary participant of its own, which is what
+        // makes the question meaningful; and the other room does not show it to an ordinary participant either.
+        final List<String> shownOnOwnSide = realAddressesShown(ownSide, joiner.nickname);
+        final List<String> shownOnOtherSide = realAddressesShown(observer, joiner.nickname);
+        Assertions.assertAll(
+                () -> Assertions.assertTrue(shownOnOwnSide.isEmpty(), "A participant in " + joinSide.where() + " expected not to be shown the real "
+                        + "address of " + joiner.nickname + " in their own room, which hides addresses, but was shown " + shownOnOwnSide
+                        + ", so the test could not show what the other room discloses."),
+                () -> Assertions.assertTrue(shownOnOtherSide.isEmpty(), "A participant in " + observerSide.where() + " expected not to be shown "
+                        + "the real address of " + joiner.nickname + ", who is in " + joinSide.where() + ", a room that hides addresses, but was "
+                        + "shown " + shownOnOtherSide + "."));
+    }
+
+    // The real addresses that the presences of a nickname, as a user received them, carry in their muc#user item.
+    private static List<String> realAddressesShown(Occupant observer, String nickname) {
+        synchronized (observer.presences) {
+            return observer.presences.stream()
+                    .filter(presence -> nickname.equals(presence.getFrom().getResourceOrEmpty().toString()))
+                    .map(MUCUser::from)
+                    .filter(user -> user != null && user.getItem() != null && user.getItem().getJid() != null)
+                    .map(user -> user.getItem().getJid().toString())
+                    .distinct()
+                    .toList();
+        }
     }
 
     private void assertJoinSeen(Side joinSide, Side observerSide) throws Exception {
