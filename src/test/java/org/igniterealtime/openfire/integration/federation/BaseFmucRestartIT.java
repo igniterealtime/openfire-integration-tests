@@ -1,6 +1,7 @@
 package org.igniterealtime.openfire.integration.federation;
 
 import org.jivesoftware.smack.packet.Presence;
+import org.jivesoftware.smackx.muc.MucEnterConfiguration;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Assumptions;
@@ -128,7 +129,6 @@ public abstract class BaseFmucRestartIT extends BaseFmucIT {
         final String restartedDomain = restartsJoiningServer() ? XMPP1_DOMAIN : XMPP2_DOMAIN;
         final String survivorDomain = restartsJoiningServer() ? XMPP2_DOMAIN : XMPP1_DOMAIN;
         final String survivorRoomAddress = restartsJoiningServer() ? FEDERATED_ROOM_2 : FEDERATED_ROOM_1;
-        final AdminConsole survivorConsole = restartsJoiningServer() ? CONSOLE_2 : CONSOLE_1;
 
         final Federated federated = federate();
         survivor = restartsJoiningServer() ? federated.second() : federated.first();
@@ -173,12 +173,35 @@ public abstract class BaseFmucRestartIT extends BaseFmucIT {
         // survivor's server holds.
         await(() -> leaveThenReturnSeen(presencesBeforeDown), DELIVERY_TIMEOUT);
         sawLeaveThenReturn = leaveThenReturnSeen(presencesBeforeDown) && survivor.seesOccupant(returningNickname);
-        survivorServerEntries = survivorConsole.occupantsWithNickname(survivorRoomAddress, returningNickname);
         survivorOccupantsAfterReturn = survivor.describeOccupants();
-        logger.info("Observed: after {} {}, {} saw the occupants {}; {} saw {} and the presences of {}: {}; the Occupants page of {} on {} lists {} occupant(s) named {}.",
+        survivorServerEntries = occupantsWithNicknameAsAModeratorIsTold(survivorDomain, survivorRoomAddress, returningNickname);
+        logger.info("Observed: after {} {}, {} saw the occupants {}; {} saw {} and the presences of {}: {}; a moderator of {} on {} is told of {} occupant(s) named {}.",
                 restartedDescription(), failure().restarted, rejoined.nickname, rejoined.describeOccupants(), survivor.nickname,
                 survivorOccupantsAfterReturn, returningNickname, survivor.describePresencesOf(returningNickname), survivorRoomAddress,
                 survivorDomain, survivorServerEntries, returningNickname);
+    }
+
+    /**
+     * How many occupants with a nickname the survivor's server holds in its room, as a moderator in the room is told
+     * when they ask for the room's lists of moderators and of participants (XEP-0045 muc#admin queries). The server's
+     * administrator, who owns the room, joins it under a nickname of its own to ask, and leaves again.
+     *
+     * Openfire answers each list with one item for each occupant that holds that role, with the occupant's nickname, so
+     * an occupant held twice under one nickname is listed twice; Smack keeps one entry for each item. A client's own
+     * view of the room keeps one entry per nickname, so it cannot show this. Visitors are not counted: neither list
+     * includes them.
+     */
+    private int occupantsWithNicknameAsAModeratorIsTold(String domain, String room, String nickname) throws Exception {
+        final int port = XMPP1_DOMAIN.equals(domain) ? XMPP1_PORT : XMPP2_PORT;
+        final Occupant moderator = join(port, domain, ADMIN, ADMIN_PASSWORD, room, ADMIN + "-counting-" + shortId(),
+                MucEnterConfiguration.Builder::requestNoHistory);
+        try {
+            final List<org.jivesoftware.smackx.muc.Occupant> listed = new ArrayList<>(moderator.room.getModerators());
+            listed.addAll(moderator.room.getParticipants());
+            return (int) listed.stream().filter(occupant -> nickname.equals(occupant.getNick().toString())).count();
+        } finally {
+            moderator.room.leave();
+        }
     }
 
     /**
@@ -256,8 +279,9 @@ public abstract class BaseFmucRestartIT extends BaseFmucIT {
                         + " expected to see " + returningNickname + " leave and then come back, but received the presences "
                         + survivor.describePresencesOf(returningNickname) + " from them since the server went down. The occupants they saw: "
                         + survivorOccupantsAfterReturn + "."),
-                () -> Assertions.assertEquals(1, survivorServerEntries, context() + "the Occupants page of " + survivorRoom()
-                        + " expected to list one occupant named " + returningNickname + ", but listed " + survivorServerEntries + "."));
+                () -> Assertions.assertEquals(1, survivorServerEntries, context() + "a moderator of " + survivorRoom()
+                        + " who asked for the room's moderators and participants expected to be told of one occupant named "
+                        + returningNickname + ", but was told of " + survivorServerEntries + "."));
     }
 
     /**
