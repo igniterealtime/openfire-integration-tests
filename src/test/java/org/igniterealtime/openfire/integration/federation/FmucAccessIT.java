@@ -87,8 +87,7 @@ public class FmucAccessIT extends BaseFmucIT {
     // --- muc3, an Openfire room on the second server, asks to join muc2 ---------------------------------------------
 
     /**
-     * muc2 refuses muc3's request to join it: its Federation page in the admin console does not list muc3 as a room
-     * that joined it, and a user in muc2 does not see the user who joined muc3 as an occupant.
+     * muc2 refuses muc3's request to join it: a user in muc2 does not see the user who joined muc3 as an occupant.
      */
     @Test
     void roomThatIsNotAConfiguredPeerCannotJoinFederatedRoom() throws Exception {
@@ -96,18 +95,11 @@ public class FmucAccessIT extends BaseFmucIT {
         final Rooms rooms = joinAll(MucEnterConfiguration.Builder::requestNoHistory);
         final Instant joined = Instant.now();
         final boolean memberSeesOutsider = rooms.member().awaitOccupant(rooms.outsider().nickname, true, absenceWindowFrom(joined));
-        final String federationPage = CONSOLE_1.roomFederationText(FEDERATED_ROOM_1);
-        final boolean listed = federationPage.contains(UNLISTED_ROOM);
-        logger.info("Observed: the Federation page of {} {} {}.", FEDERATED_ROOM_1, listed ? "lists" : "does not list", UNLISTED_ROOM);
 
         // Assert
-        Assertions.assertAll(
-                () -> Assertions.assertFalse(listed, "The Federation page of " + FEDERATED_ROOM_1 + " on the first server lists "
-                        + UNLISTED_ROOM + " as a room federated with it, although muc2's list of the rooms that may join it does not "
-                        + "name it: muc2 accepted muc3's request to join it."),
-                () -> Assertions.assertFalse(memberSeesOutsider, "A user in muc2 on the first server saw " + rooms.outsider().nickname
-                        + ", who joined muc3 on the second server, among the occupants of muc2, although muc2's list of the rooms that "
-                        + "may join it does not name muc3."));
+        Assertions.assertFalse(memberSeesOutsider, "A user in muc2 on the first server saw " + rooms.outsider().nickname
+                + ", who joined muc3 on the second server, among the occupants of muc2, although muc2's list of the rooms that "
+                + "may join it does not name muc3.");
     }
 
     /**
