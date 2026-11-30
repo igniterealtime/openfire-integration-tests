@@ -93,6 +93,10 @@ public abstract class BaseFmucRestartIT extends BaseFmucIT {
     private long missedMessageWaitedSeconds;
     private boolean sawLeaveThenReturn;
     private int survivorServerEntries;
+
+    // The administrator of the survivor's server, in the survivor's room from just after the federation is established
+    // until the end of the class, who asks for the room's lists of occupants at the end of the scenario.
+    private Occupant moderator;
     private String survivorOccupantsAfterReturn;
     private boolean relayHeld;
 
@@ -134,6 +138,14 @@ public abstract class BaseFmucRestartIT extends BaseFmucIT {
         survivor = restartsJoiningServer() ? federated.second() : federated.first();
         final Occupant leaving = restartsJoiningServer() ? federated.first() : federated.second();
         returningNickname = leaving.nickname;
+
+        // The moderator who counts the survivor's occupants at the end joins now, once the test users' joins have
+        // started the federation, and stays, silent, until the end of the class: a join later on would be a new local
+        // join of the survivor's room, which on the joining side makes the room try to join the other again, and so
+        // would change what the scenario measures.
+        moderator = join(restartsJoiningServer() ? XMPP2_PORT : XMPP1_PORT, survivorDomain, ADMIN, ADMIN_PASSWORD, survivorRoomAddress,
+                "fmuc-counting-moderator-" + shortId(), MucEnterConfiguration.Builder::requestNoHistory);
+        survivor.awaitOccupant(moderator.nickname, true, DELIVERY_TIMEOUT);
         final int presencesBeforeDown = survivor.presences.size();
 
         // The server goes down, and the survivor sends a message.
@@ -174,7 +186,7 @@ public abstract class BaseFmucRestartIT extends BaseFmucIT {
         await(() -> leaveThenReturnSeen(presencesBeforeDown), DELIVERY_TIMEOUT);
         sawLeaveThenReturn = leaveThenReturnSeen(presencesBeforeDown) && survivor.seesOccupant(returningNickname);
         survivorOccupantsAfterReturn = survivor.describeOccupants();
-        survivorServerEntries = occupantsWithNicknameAsAModeratorIsTold(survivorDomain, survivorRoomAddress, returningNickname);
+        survivorServerEntries = occupantsWithNicknameAsAModeratorIsTold(returningNickname);
         logger.info("Observed: after {} {}, {} saw the occupants {}; {} saw {} and the presences of {}: {}; a moderator of {} on {} is told of {} occupant(s) named {}.",
                 restartedDescription(), failure().restarted, rejoined.nickname, rejoined.describeOccupants(), survivor.nickname,
                 survivorOccupantsAfterReturn, returningNickname, survivor.describePresencesOf(returningNickname), survivorRoomAddress,
@@ -183,25 +195,19 @@ public abstract class BaseFmucRestartIT extends BaseFmucIT {
 
     /**
      * How many occupants with a nickname the survivor's server holds in its room, as a moderator in the room is told
-     * when they ask for the room's lists of moderators and of participants (XEP-0045 muc#admin queries). The server's
-     * administrator, who owns the room, joins it under a nickname of its own to ask, and leaves again.
+     * when they ask for the room's lists of moderators and of participants (XEP-0045 muc#admin queries). The asking
+     * moderator is the server's administrator, who owns the room and has been in it, silent, since just after the
+     * federation was established ({@link #moderator}), so that asking causes no join.
      *
      * Openfire answers each list with one item for each occupant that holds that role, with the occupant's nickname, so
      * an occupant held twice under one nickname is listed twice; Smack keeps one entry for each item. A client's own
      * view of the room keeps one entry per nickname, so it cannot show this. Visitors are not counted: neither list
      * includes them.
      */
-    private int occupantsWithNicknameAsAModeratorIsTold(String domain, String room, String nickname) throws Exception {
-        final int port = XMPP1_DOMAIN.equals(domain) ? XMPP1_PORT : XMPP2_PORT;
-        final Occupant moderator = join(port, domain, ADMIN, ADMIN_PASSWORD, room, ADMIN + "-counting-" + shortId(),
-                MucEnterConfiguration.Builder::requestNoHistory);
-        try {
-            final List<org.jivesoftware.smackx.muc.Occupant> listed = new ArrayList<>(moderator.room.getModerators());
-            listed.addAll(moderator.room.getParticipants());
-            return (int) listed.stream().filter(occupant -> nickname.equals(occupant.getNick().toString())).count();
-        } finally {
-            moderator.room.leave();
-        }
+    private int occupantsWithNicknameAsAModeratorIsTold(String nickname) throws Exception {
+        final List<org.jivesoftware.smackx.muc.Occupant> listed = new ArrayList<>(moderator.room.getModerators());
+        listed.addAll(moderator.room.getParticipants());
+        return (int) listed.stream().filter(occupant -> nickname.equals(occupant.getNick().toString())).count();
     }
 
     /**
