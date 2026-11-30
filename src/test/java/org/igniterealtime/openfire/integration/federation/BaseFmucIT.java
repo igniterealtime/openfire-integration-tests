@@ -104,9 +104,6 @@ public abstract class BaseFmucIT extends BaseFederationIT {
     protected static final AdminConsole CONSOLE_1 = new AdminConsole(XMPP1_ADMIN_CONSOLE_PORT);
     protected static final AdminConsole CONSOLE_2 = new AdminConsole(XMPP2_ADMIN_CONSOLE_PORT);
 
-    // What the Federation page of a room shows when the room has no federation in progress or established.
-    protected static final String NO_ONGOING_FEDERATION = "there is no ongoing federation";
-
     // The rooms that may join each federated room, as fmuc.sql stores them (fmucInboundNodes), by server and room name.
     private static final Map<String, Map<String, String>> EXPECTED_INBOUND_NODES = Map.of(
             XMPP1_DOMAIN, Map.of("muc2", FMUC_PERMITTED_PEER_ROOM),
@@ -515,24 +512,6 @@ public abstract class BaseFmucIT extends BaseFederationIT {
                 return Optional.ofNullable(found.get());
             }
             Thread.sleep(POLL_INTERVAL.toMillis());
-        }
-    }
-
-    /**
-     * Waits until the Federation page of a room shows that it has no federation in progress or established.
-     *
-     * @return whether it did in time
-     */
-    protected static boolean awaitNoOngoingFederation(AdminConsole console, String room, Duration timeout) throws Exception {
-        final Instant deadline = Instant.now().plus(timeout);
-        while (true) {
-            if (console.roomFederationText(room).contains(NO_ONGOING_FEDERATION)) {
-                return true;
-            }
-            if (!Instant.now().isBefore(deadline)) {
-                return false;
-            }
-            Thread.sleep(POLL_INTERVAL.toMillis() * 5);
         }
     }
 
