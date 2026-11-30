@@ -124,8 +124,9 @@ switched off and on again, so that no class depends on the one before it. The se
 relay (see "Breaking connections between the servers"), so that the tests can take the link between them down, but
 without Stream Management on the server-to-server connections, which is how Openfire is configured by default. Several
 classes stop, kill and start a server, and change the federation settings of a room and system properties through each
-server's admin console (`AdminConsole`), as these cannot be changed over XMPP; each restores what it changed afterwards,
-whether its tests passed or not.
+server's admin console (`AdminConsole`); each restores what it changed afterwards, whether its tests passed or not. The
+tests use the admin console only to post its Federation and System Properties forms, because nothing else can change
+those settings on a running server; they read no state from its pages.
 
 `./mvnw verify -Pfmuc,fmuc-stream-management` runs the same tests with Stream Management (XEP-0198) and resumption on
 the server-to-server connections (the overlay `stream-management.sql`), and writes to

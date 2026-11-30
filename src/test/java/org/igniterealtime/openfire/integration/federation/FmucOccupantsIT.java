@@ -22,8 +22,9 @@ import static org.igniterealtime.openfire.integration.federation.FederatedTestEn
  * federation is in place ({@link #federate()}); the user who acts or joins afterwards is a third user. Tests whose
  * names start with "joinerWhoStartsFederation" (and the test of what a later joiner receives of the history from before
  * federation) instead have a user join the room on the first server while that room has no federation, so that the
- * join itself starts federation; they check both, from muc2's Federation page before the join and from the first
- * server's log after it, so that a federation left over from an earlier test cannot pass for one that the join started.
+ * join itself starts federation. They first switch federation of muc2 and muc4 off and on again, which clears a
+ * federation left over from an earlier test, and check the first server's log after the join, so that such a
+ * federation cannot pass for one that the join started.
  *
  * Each run of a test gives its users nicknames of their own, so that an occupant left behind by an earlier test cannot
  * satisfy, or upset, an assertion. The subject of a room can be changed only by a moderator ({@code canchangesubject}
