@@ -84,6 +84,78 @@ Each run writes its test reports, and the Openfire logs of both servers (`1-open
 directory: `target/failsafe-reports/dialback`, `target/failsafe-reports/sasl-external` and
 `target/failsafe-reports/stream-management`.
 
+### FMUC
+
+`./mvnw verify -Pfmuc` runs the tests of FMUC ([XEP-0289](https://xmpp.org/extensions/xep-0289.html), federated group
+chat), and only those, in the Failsafe execution `fmuc`, on a fresh federated environment in which the servers
+authenticate to each other with dialback. `xmpp.muc.room.fmuc.enabled` is true on both servers, and room `muc2` on the
+first server is federated with room `muc4` on the second (`muc2` joins `muc4`, in master-master mode). Each of the two
+lists the rooms that may join it (`fmucInboundNodes`, which the admin console does not show): `muc4` lists `muc2`, and
+`muc2` lists only a room of the tests' fake FMUC node (`permitted@fmuc-peer.xmpp2.localhost.example`, see below). Rooms
+`muc1` and `muc3` are not federated. The SQL overlay `src/test/resources/docker/federation/fmuc.sql` sets this up.
+It also shortens the timings of an FMUC that probes the link between the rooms and repairs a federation after a
+failure (`xmpp.muc.room.fmuc.join.timeout`, `.retry.*`, `.link.*`), which the tests' expectations about the link
+assume; Openfire 5.2.0 and earlier have none of these properties and ignore them. Where a test needs to know that a
+room asked another to join it, it looks in the server's log for a new line that names both rooms, whatever its
+wording.
+
+Run one class, or one test, with `-Dit.test`, which needs the profile too:
+
+```bash
+./mvnw verify -Pfmuc -Dit.test=FmucMessagingIT
+./mvnw verify -Pfmuc -Dit.test=FmucAccessIT#unlistedRoomOfAnotherNodeIsRejected
+```
+
+A full FMUC run takes well over fifteen minutes: several tests wait out a network failure of two minutes, and each
+restart class stops and starts a server. Some of the tests fail by design: they reproduce defects of FMUC, an
+experimental feature of Openfire, and pass once those are fixed. The pull request that adds them and the Openfire
+tickets that they reproduce list which. They are therefore not part of the default `./mvnw verify`, which Openfire's CI
+runs.
+
+What the classes test:
+
+- `FmucMessagingIT`, `FmucOccupantsIT`: messages, occupants joining and leaving, presence, subject and history, as the
+  users of each room see those of the other.
+- `FmucHistoryIT`: searching each room's archive with Message Archive Management.
+- `FmucAccessIT`: whether a room that `muc2` does not list (`muc3`, and a room of the fake node) can join it.
+- `FmucForgedSenderIT`: what a room that `muc2` lists can make `muc2` do when it lies: messages under another
+  occupant's name, and moderator or owner standing claimed for one of its occupants.
+- `FmucResilienceIT`: a broken link, a silent network failure, federation switched off and on, a client that drops.
+- `FmucJoiningServerRestartIT`, `FmucJoinedServerRestartIT`, and the `ProcessCrash` and `HostFailure` variants of each:
+  one server goes down and comes back. Each class performs its scenario once, and each test reports one outcome of it.
+
+Before the first test of each class, FMUC is switched on for both servers and federation of `muc2` and `muc4` is
+switched off and on again, so that no class depends on the one before it. The servers reach each other through the
+relay (see "Breaking connections between the servers"), so that the tests can take the link between them down, but
+without Stream Management on the server-to-server connections, which is how Openfire is configured by default. Several
+classes stop, kill and start a server, and change the federation settings of a room and system properties through each
+server's admin console (`AdminConsole`); each restores what it changed afterwards, whether its tests passed or not. The
+tests use the admin console only to post its Federation and System Properties forms, because nothing else can change
+those settings on a running server; they read no state from its pages.
+
+`./mvnw verify -Pfmuc,fmuc-stream-management` runs the same tests with Stream Management (XEP-0198) and resumption on
+the server-to-server connections (the overlay `stream-management.sql`), and writes to
+`target/failsafe-reports/fmuc-stream-management`. It shows what resumption changes for FMUC, and is not part of the
+FMUC run.
+
+The FMUC run also installs the [Monitoring plugin](https://github.com/igniterealtime/openfire-monitoring-plugin) on
+both servers, as it provides Message Archive Management ([XEP-0313](https://xmpp.org/extensions/xep-0313.html)) on MUC
+rooms, with which `FmucHistoryIT` searches the history of the federated rooms. The profile copies the version that the
+property `monitoring-plugin.version` names (2.8.0, which needs Openfire 5.1.0 or later) from the Ignite Realtime Maven
+repository to `target/fmuc-plugins`, and `FederatedTestEnvironment` copies it into each running server and waits until
+the server's log reports that it has loaded it. Openfire looks for new plugins every 20 seconds, so this adds up to half
+a minute to the start of the run. The plugin is not installed in the default run.
+
+`FmucForgedSenderIT` and `FmucAccessIT` use a fake FMUC node (`FakeFmucNode`): an external component
+([XEP-0114](https://xmpp.org/extensions/xep-0114.html)) connected to the second server as
+`fmuc-peer.xmpp2.localhost.example`, which sends raw FMUC stanzas that reach `muc2` over the ordinary server-to-server
+connection. For it, the FMUC run makes the second server accept external components (an SQL overlay written for that
+server only, with the secret `fmuc-peer-secret`), points the first server's DNS override for that domain at the relay,
+and has the relay forward a port on the host to the second server's component port (5275), which the federated
+environment does not publish. The methods that break the link between the servers leave that forwarding alone.
+
+The run writes its test reports and Openfire logs to `target/failsafe-reports/fmuc`.
+
 ### Configuring Openfire Version
 
 By default, the tests will use the `latest` tag of the Openfire Docker image. You can specify a different version by setting the `OPENFIRE_TAG` environment variable:
@@ -120,15 +192,29 @@ Server 2 (xmpp2.localhost.example):
 
 - **Choose the configurations with JUnit tags.** A test tagged `federation` (a test of stanzas sent between the
   servers) runs in all three configurations. A test tagged `stream-management` as well runs only in the Stream
-  Management configuration. A test without a tag runs only with dialback. No change to `pom.xml` is needed.
+  Management configuration. A test tagged `fmuc` runs only in the FMUC configuration (`-Pfmuc`), and never in the
+  default run. A test without a tag runs only with dialback. No change to `pom.xml` is needed.
 - **Skip a test of a feature that older Openfire versions don't have.** Openfire's maintenance branches (5.0 and 5.1)
   run this repository's tests in their CI too, so such a test must skip itself on those versions, with the reason, as
   `StreamManagementFederationIT` does: it checks the version that the server reports (XEP-0092).
-- **Breaking connections between the servers.** In the Stream Management configuration, each server reaches the other
-  through a relay: a [Toxiproxy](https://github.com/Shopify/toxiproxy) container (`openfire-s2s-relay`), which joins the
-  network of the `xmpp1` container as `s2s-relay` and reaches the servers by their Compose service names.
-  `FederatedTestEnvironment` defines its settings, and lets a test make it drop what it relays
-  (`dropRelayed`) or break the connections through it (`breakRelayedConnections`).
+- **Breaking connections between the servers.** In the Stream Management and FMUC configurations, each server reaches
+  the other, and the other's conference service, through a relay: a [Toxiproxy](https://github.com/Shopify/toxiproxy)
+  container (`openfire-s2s-relay`), which joins the network of the `xmpp1` container as `s2s-relay` and reaches the
+  servers by their Compose service names. `FederatedTestEnvironment` defines its settings (the system property
+  `openfire.it.s2s-relay` enables it without Stream Management), and lets a test make it drop what it relays
+  (`dropRelayed`), break the connections through it (`breakRelayedConnections`), take the link down and up again
+  (`cutRelay`, `restoreRelay`), or hold back everything it relays without closing any connection, a silent network
+  failure, and release it in order afterwards (`holdRelayed`, `releaseRelayed`, with Toxiproxy's latency toxic).
+  Toxiproxy cannot release what it held for a connection whose other end closed during the hold (as happens in the
+  long silent failures, where Openfire closes the idle connections), and its API stops answering until it gives up.
+  `releaseRelayed` then restarts the relay container (keeping its address on the network) and creates its proxies
+  again, which closes every connection through it and drops what it held; it logs a warning, and how long the release
+  took.
+- **Restarting a server.** `FederatedTestEnvironment.stopServer` and `startServer` stop and start one server's
+  container, which keeps its files and its database, and wait until it accepts client connections again and has
+  loaded the installed plugins again. `killServer` kills the container instead (`docker kill`), as a crash of the
+  process would: Openfire does not shut down, but the operating system still closes its connections. For a failure of
+  the whole host, which closes nothing, hold the relay (`holdRelayed`) before the kill and release it after the start.
 
 
 ### Keeping Up to Date
