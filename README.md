@@ -93,6 +93,11 @@ first server is federated with room `muc4` on the second (`muc2` joins `muc4`, i
 lists the rooms that may join it (`fmucInboundNodes`, which the admin console does not show): `muc4` lists `muc2`, and
 `muc2` lists only a room of the tests' fake FMUC node (`permitted@fmuc-peer.xmpp2.localhost.example`, see below). Rooms
 `muc1` and `muc3` are not federated. The SQL overlay `src/test/resources/docker/federation/fmuc.sql` sets this up.
+It also shortens the timings of an FMUC that probes the link between the rooms and repairs a federation after a
+failure (`xmpp.muc.room.fmuc.join.timeout`, `.retry.*`, `.link.*`), which the tests' expectations about the link
+assume; Openfire 5.2.0 and earlier have none of these properties and ignore them. Where a test needs to know that a
+room asked another to join it, it looks in the server's log for a new line that names both rooms, whatever its
+wording.
 
 Run one class, or one test, with `-Dit.test`, which needs the profile too:
 
