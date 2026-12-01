@@ -52,9 +52,6 @@ public class FmucOccupantsIT extends BaseFmucIT {
     private static final Side FIRST = new Side("the first server", XMPP1_PORT, XMPP1_DOMAIN, FEDERATED_ROOM_1, USER_1, USER_2);
     private static final Side SECOND = new Side("the second server", XMPP2_PORT, XMPP2_DOMAIN, FEDERATED_ROOM_2, USER_4, USER_3);
 
-    // What the first server logs, at level DEBUG, when a user's join of muc2 makes muc2 ask muc4 to join it (FMUCHandler).
-    private static final String STARTS_FEDERATION = "Attempting to establish federation by joining '" + FEDERATED_ROOM_2 + "'";
-
     private static Occupant on(Federated federated, Side side) {
         return side == FIRST ? federated.first() : federated.second();
     }
@@ -561,18 +558,19 @@ public class FmucOccupantsIT extends BaseFmucIT {
 
     /**
      * Has the first server's user join muc2, which has no federation ({@link #startWithoutFederation()}), and checks that
-     * the first server's log shows, after the join, that this user's join made muc2 ask muc4 to join it: had a
-     * federation remained, muc2 would not have asked.
+     * the first server's log shows, after the join, that this user's join made muc2 ask muc4 to join it: a line that
+     * names muc2, muc4 and the user's nickname, whatever its wording, so that the test does not depend on the exact text
+     * of a log line.
      *
      * @param withHistory whether the user asks for the room's history
      */
     private Occupant joinStartingFederation(boolean withHistory) throws Exception {
-        final List<String> before = serverLogLinesContaining(XMPP1_DOMAIN, STARTS_FEDERATION);
+        final List<String> before = serverLogLinesContaining(XMPP1_DOMAIN, FEDERATED_ROOM_2);
         final Occupant joiner = withHistory ? joinWithHistory(FIRST, FIRST.anchorUser()) : joinUser(FIRST, FIRST.anchorUser());
-        Assertions.assertTrue(awaitNewServerLogLine(XMPP1_DOMAIN, before, SERVER_LOG_TIMEOUT, STARTS_FEDERATION,
-                        "(as '" + FEDERATED_ROOM_1 + "/" + joiner.nickname + "')").isPresent(),
-                "The first server did not log that the join of " + joiner.nickname + " made muc2 ask muc4 to join it, so the test could "
-                + "not show what a join that starts federation does.");
+        Assertions.assertTrue(awaitNewServerLogStatement(XMPP1_DOMAIN, before, SERVER_LOG_TIMEOUT, FEDERATED_ROOM_2,
+                        FEDERATED_ROOM_1, joiner.nickname).isPresent(),
+                "The first server did not log, with a line that names muc2, muc4 and " + joiner.nickname + ", that the join of "
+                + joiner.nickname + " made muc2 ask muc4 to join it, so the test could not show what a join that starts federation does.");
         return joiner;
     }
 

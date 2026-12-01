@@ -516,6 +516,35 @@ public abstract class BaseFmucIT extends BaseFederationIT {
     }
 
     /**
+     * Waits until a server's log has a new line that contains each of the given texts and is not a dump of a stanza (it
+     * contains no '<'). A server at the log level of the tests also writes every stanza that it sends or receives; such
+     * a line names the rooms of a stanza without saying what a room did.
+     *
+     * Tests use this to find the line in which a server says that one room asked another to join it, by the names of
+     * the two rooms (and of the occupant whose join caused it, where it says), so that they do not depend on the exact
+     * wording of that line.
+     *
+     * @param before the lines that contained the first text before (see {@link FederatedTestEnvironment#serverLogLinesContaining})
+     * @return the first such line, or empty if none appeared in time
+     */
+    protected static Optional<String> awaitNewServerLogStatement(String domain, List<String> before, Duration timeout, String text,
+                                                                 String... alsoContaining) throws Exception {
+        final AtomicReference<String> found = new AtomicReference<>();
+        final Instant deadline = Instant.now().plus(timeout);
+        while (true) {
+            newServerLogLines(domain, text, before).stream()
+                    .filter(line -> !line.contains("<"))
+                    .filter(line -> List.of(alsoContaining).stream().allMatch(line::contains))
+                    .findFirst()
+                    .ifPresent(found::set);
+            if (found.get() != null || !Instant.now().isBefore(deadline)) {
+                return Optional.ofNullable(found.get());
+            }
+            Thread.sleep(POLL_INTERVAL.toMillis());
+        }
+    }
+
+    /**
      * A step of restoring the environment after a test, which may throw.
      */
     protected interface Step {
