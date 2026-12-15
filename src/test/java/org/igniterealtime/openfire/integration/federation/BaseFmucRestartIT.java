@@ -6,6 +6,7 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.slf4j.Logger;
@@ -15,15 +16,17 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import static org.igniterealtime.openfire.integration.federation.FederatedTestEnvironment.*;
 
 /**
  * Base class for integration tests of how FMUC (XEP-0289, federated MUC) recovers when one of the two servers goes down
  * and comes back: a user is in each federated room, with messages crossing in both directions; one server goes down
- * (as each subclass says: stopped, its process crashed, or its whole host failed); the user on the other server (the
- * survivor) sends a message while it is down; the server is started again, and its user reconnects and rejoins with
- * the same nickname, asking for history.
+ * (as each subclass says: stopped, its process crashed, or its whole host failed); nobody speaks until the user on the
+ * other server (the survivor) has been shown the users of the server that went down leaving; the survivor then sends a
+ * message; the server is started again, and its user reconnects and rejoins with the same nickname, asking for history.
  *
  * The scenario is performed once, before the tests of the class ({@link #performScenario()}), and each test reports
  * one outcome of it, so that each outcome passes or fails on its own and the server is restarted only once per class.
@@ -41,10 +44,19 @@ public abstract class BaseFmucRestartIT extends BaseFmucIT {
     // several attempts.
     private static final Duration RECOVERY_TIMEOUT = Duration.ofSeconds(60);
 
-    // How long the survivor is watched, after the other server goes down, for the occupants of that server to leave. A
-    // server that is shut down, or whose process ends, closes its server-to-server connections as it goes, so the
-    // survivor's server can tell at once.
-    private static final Duration SERVER_DOWN_OBSERVATION = Duration.ofSeconds(30);
+    // The timings of FMUC in this environment (fmuc.sql): an idle link is probed every 20 seconds, a probe that is not
+    // answered within 10 is a failure, and the link timeout keeps its default of 10, after which the occupants of a room
+    // that cannot be reached are shown as leaving.
+    private static final Duration PROBE_INTERVAL = Duration.ofSeconds(20);
+    private static final Duration PROBE_TIMEOUT = Duration.ofSeconds(10);
+    private static final Duration LINK_TIMEOUT = Duration.ofSeconds(10);
+
+    // Allowance for the second at which deadlines are acted on, for the leave to reach the survivor's client, and for
+    // the server going down not to be instantaneous.
+    private static final Duration MARGIN = Duration.ofSeconds(5);
+
+    // How long the page of the survivor's room is given, once the leave was seen, to show the federation's new state.
+    private static final Duration PAGE_SETTLE = Duration.ofSeconds(10);
 
     // How many messages of history the user who rejoins asks for: enough for every message of the scenario.
     private static final int REJOIN_HISTORY_STANZAS = 50;
@@ -74,6 +86,20 @@ public abstract class BaseFmucRestartIT extends BaseFmucIT {
     }
 
     /**
+     * How soon after the server goes down the survivor must be shown its users leaving, in a room where nobody speaks.
+     *
+     * When the server is stopped or its process crashes, its connections close, so the survivor's room probes at once
+     * (R58): the probe is refused, or goes unanswered for the probe timeout, and the leave follows the link timeout
+     * later (R59). Without that probe a quiet room would find out only after the probe interval. When the host fails,
+     * nothing closes, so the survivor's room finds out from the probe it sends once nothing has been received for the
+     * probe interval, which then goes unanswered for the probe timeout.
+     */
+    private Duration leaveWithin() {
+        final Duration detection = failure() == Failure.HOST_FAILURE ? PROBE_INTERVAL.plus(PROBE_TIMEOUT) : PROBE_TIMEOUT;
+        return detection.plus(LINK_TIMEOUT).plus(MARGIN);
+    }
+
+    /**
      * Whether the server that goes down is the first (whose room, muc2, joins muc4), rather than the second.
      */
     protected abstract boolean restartsJoiningServer();
@@ -87,11 +113,14 @@ public abstract class BaseFmucRestartIT extends BaseFmucIT {
     private Occupant survivor;
     private String returningNickname;
     private String sentWhileDown;
-    private boolean sawLeaveWhileDown;
+    private Duration leaveSeenAfter;
+    private String survivorFederationPageAfterLeave;
+    private String survivorFederationStateAfterLeave;
+    private boolean sawLeaveThenReturn;
     private Crossing crossing;
     private boolean missedMessageArrived;
     private long missedMessageWaitedSeconds;
-    private boolean sawLeaveThenReturn;
+    private boolean survivorSeesReturningUser;
     private int survivorServerEntries;
 
     // The administrator of the survivor's server, in the survivor's room from just after the federation is established
@@ -133,6 +162,7 @@ public abstract class BaseFmucRestartIT extends BaseFmucIT {
         final String restartedDomain = restartsJoiningServer() ? XMPP1_DOMAIN : XMPP2_DOMAIN;
         final String survivorDomain = restartsJoiningServer() ? XMPP2_DOMAIN : XMPP1_DOMAIN;
         final String survivorRoomAddress = restartsJoiningServer() ? FEDERATED_ROOM_2 : FEDERATED_ROOM_1;
+        final AdminConsole survivorConsole = restartsJoiningServer() ? CONSOLE_2 : CONSOLE_1;
 
         final Federated federated = federate();
         survivor = restartsJoiningServer() ? federated.second() : federated.first();
@@ -147,21 +177,43 @@ public abstract class BaseFmucRestartIT extends BaseFmucIT {
                 "fmuc-counting-moderator-" + shortId(), MucEnterConfiguration.Builder::requestNoHistory);
         survivor.awaitOccupant(moderator.nickname, true, DELIVERY_TIMEOUT);
         final int presencesBeforeDown = survivor.presences.size();
+        beforeServerGoesDown();
 
-        // The server goes down, and the survivor sends a message.
+        // The server goes down. Nobody speaks in the survivor's room: it must find out by itself.
         if (failure() == Failure.HOST_FAILURE) {
             relayHeld = true;
             holdRelayed();
         }
+        final Instant down = Instant.now();
         if (failure() == Failure.STOP) {
             stopServer(restartedDomain);
         } else {
             killServer(restartedDomain);
         }
-        sawLeaveWhileDown = survivor.awaitOccupant(returningNickname, false, SERVER_DOWN_OBSERVATION);
-        logger.info("Observed: after {} {}, {} in {} {} {} leave within {} seconds; occupants seen: {}.", restartedDescription(), failure().down,
-                survivor.nickname, survivorRoom(), sawLeaveWhileDown ? "saw" : "did not see", returningNickname,
-                SERVER_DOWN_OBSERVATION.toSeconds(), survivor.describeOccupants());
+        // An orderly stop takes a few seconds, at the end of which its connections close; the time allowed counts from
+        // then. The time of the leave counts from before the server was told to go down.
+        final Instant gone = Instant.now();
+        final boolean sawLeave = survivor.awaitOccupant(returningNickname, false, untilNonNegative(gone.plus(leaveWithin())));
+        leaveSeenAfter = sawLeave ? Duration.between(down, Instant.now()) : null;
+        logger.info("Observed: after {} {}, {} in {} {} {} leave{} (allowed {} seconds); occupants seen: {}.", restartedDescription(), failure().down,
+                survivor.nickname, survivorRoom(), sawLeave ? "saw" : "did not see", returningNickname,
+                sawLeave ? " after " + leaveSeenAfter.toMillis() + " ms" : "", leaveWithin().toSeconds(), survivor.describeOccupants());
+
+        // What the Federation page of the survivor's room shows once its users saw the other side leave. A stopped server
+        // may have announced the leave itself before the link timeout passed, so the page is given until the time that
+        // the leave was allowed, and a little longer.
+        final String peerAddress = restartsJoiningServer() ? FEDERATED_ROOM_1 : FEDERATED_ROOM_2;
+        final Instant settled = Instant.now().plus(PAGE_SETTLE);
+        final Instant allowed = gone.plus(leaveWithin()).plus(PAGE_SETTLE);
+        final Instant pageDeadline = settled.isAfter(allowed) ? settled : allowed;
+        do {
+            survivorFederationPageAfterLeave = survivorConsole.roomFederationText(survivorRoomAddress);
+            survivorFederationStateAfterLeave = federationState(survivorFederationPageAfterLeave, peerAddress);
+            if (federationEndedAsExpected()) {
+                break;
+            }
+            Thread.sleep(1_000);
+        } while (Instant.now().isBefore(pageDeadline));
         sentWhileDown = prefix + "sent-while-" + restartedDomain + "-was-down";
         survivor.room.sendMessage(sentWhileDown);
         Assertions.assertTrue(survivor.awaitBody(sentWhileDown, DELIVERY_TIMEOUT).isPresent(), survivor.nickname + " sent a message in "
@@ -183,14 +235,68 @@ public abstract class BaseFmucRestartIT extends BaseFmucIT {
 
         // Whether the survivor saw the user leave and then come back, and how many occupants with that nickname the
         // survivor's server holds.
-        await(() -> leaveThenReturnSeen(presencesBeforeDown), DELIVERY_TIMEOUT);
-        sawLeaveThenReturn = leaveThenReturnSeen(presencesBeforeDown) && survivor.seesOccupant(returningNickname);
-        survivorOccupantsAfterReturn = survivor.describeOccupants();
+        survivorSeesReturningUser = survivor.awaitOccupant(returningNickname, true, DELIVERY_TIMEOUT);
+        // The survivor's server may hold the user's old session beside the new one until the restarted room's first
+        // message or probe arrives, which the probing above provided; a moment is allowed for it to act on that.
+        final Instant entriesDeadline = Instant.now().plus(DELIVERY_TIMEOUT);
         survivorServerEntries = occupantsWithNicknameAsAModeratorIsTold(returningNickname);
+        while (survivorServerEntries != 1 && Instant.now().isBefore(entriesDeadline)) {
+            Thread.sleep(1_000);
+            survivorServerEntries = occupantsWithNicknameAsAModeratorIsTold(returningNickname);
+        }
+        sawLeaveThenReturn = leaveThenReturnSeen(presencesBeforeDown);
+        logger.info("Observed: since the server went down, {} received from {} the presences {} ({}).", survivor.nickname, returningNickname,
+                survivor.describePresencesOf(returningNickname), sawLeaveThenReturn ? "a leave, then a return" : "no leave followed by a return");
+        survivorOccupantsAfterReturn = survivor.describeOccupants();
         logger.info("Observed: after {} {}, {} saw the occupants {}; {} saw {} and the presences of {}: {}; a moderator of {} on {} is told of {} occupant(s) named {}.",
                 restartedDescription(), failure().restarted, rejoined.nickname, rejoined.describeOccupants(), survivor.nickname,
                 survivorOccupantsAfterReturn, returningNickname, survivor.describePresencesOf(returningNickname), survivorRoomAddress,
                 survivorDomain, survivorServerEntries, returningNickname);
+        afterServerIsBack();
+    }
+
+    /**
+     * Called once the federation of the scenario is established, just before the server goes down, so that a subclass
+     * can prepare an observation of its own that needs the same restart. Does nothing by default. A subclass records
+     * what goes wrong rather than throwing, so that the scenario's own outcomes are still reported.
+     */
+    protected void beforeServerGoesDown() {
+    }
+
+    /**
+     * Called at the end of the scenario, once the server is back and its user rejoined, so that a subclass can complete
+     * the observation it prepared in {@link #beforeServerGoesDown()}. Does nothing by default; a subclass records what
+     * goes wrong rather than throwing.
+     */
+    protected void afterServerIsBack() {
+    }
+
+    private static Duration untilNonNegative(Instant end) {
+        final Duration remaining = Duration.between(Instant.now(), end);
+        return remaining.isNegative() ? Duration.ZERO : remaining;
+    }
+
+    /**
+     * The state that a room's Federation page shows for its federation with a peer (each row of its table of
+     * federations gives the peer's address, the direction, then the state), or null when the page lists no federation
+     * with it.
+     */
+    private static String federationState(String pageText, String peer) {
+        final Matcher row = Pattern.compile(Pattern.quote(peer) + " (?:This room joins it|It joins this room) (\\S+)").matcher(pageText);
+        return row.find() ? row.group(1) : null;
+    }
+
+    /**
+     * Whether the survivor's Federation page shows what the profile expects once the link timeout has passed: the
+     * federation is no longer standing. A joining room goes on retrying (R14, R59), so it shows Waiting or Joining. A
+     * joined room forgets the federation (R59), so it no longer lists it.
+     */
+    private boolean federationEndedAsExpected() {
+        final String state = survivorFederationStateAfterLeave;
+        if (!restartsJoiningServer()) {
+            return "Waiting".equals(state) || "Joining".equals(state);
+        }
+        return state == null;
     }
 
     /**
@@ -236,6 +342,9 @@ public abstract class BaseFmucRestartIT extends BaseFmucIT {
      * New messages that the returning user sends are seen by the survivor.
      */
     @Test
+    @Tag("fmuc-R15")
+    @Tag("fmuc-R48")
+    @Tag("fmuc-R52")
     void newMessagesFromRestartedServerCrossAgain() {
         final boolean fromRestarted = restartsJoiningServer() ? crossing.firstToSecond() : crossing.secondToFirst();
         Assertions.assertTrue(fromRestarted, context() + "a user in " + survivorRoom() + " expected to see new messages that "
@@ -246,6 +355,9 @@ public abstract class BaseFmucRestartIT extends BaseFmucIT {
      * New messages that the survivor sends are seen by the returning user.
      */
     @Test
+    @Tag("fmuc-R15")
+    @Tag("fmuc-R48")
+    @Tag("fmuc-R52")
     void newMessagesToRestartedServerCrossAgain() {
         final boolean toRestarted = restartsJoiningServer() ? crossing.secondToFirst() : crossing.firstToSecond();
         Assertions.assertTrue(toRestarted, context() + returningNickname + " expected to see new messages that " + survivor.nickname
@@ -266,6 +378,9 @@ public abstract class BaseFmucRestartIT extends BaseFmucIT {
      * nothing sends it again; muc4 must also accept muc2 again (it ignores muc2 as an unknown room, OF-2908).
      */
     @Test
+    @Tag("fmuc-R64")
+    @Tag("fmuc-R63")
+    @Tag("fmuc-R36")
     void messageSentWhileServerWasDownArrivesAfterwards() {
         Assertions.assertTrue(missedMessageArrived, context() + returningNickname + " expected to see the message that " + survivor.nickname
                 + " sent in " + survivorRoom() + " while " + restartedDescription() + " was down (in the room's history or otherwise), "
@@ -274,37 +389,79 @@ public abstract class BaseFmucRestartIT extends BaseFmucIT {
     }
 
     /**
-     * The survivor sees the returning user leave and then come back, and the survivor's server holds that user once:
-     * the return is a new presence after a leave, not an occupant that never left, and the server does not hold an
-     * entry for the user's old session as well as one for the new.
+     * The survivor, who was shown the returning user leave while the other server was down, is shown them return, and
+     * the survivor's server holds that user once: it does not hold an entry for the user's old session as well as one
+     * for the new.
+     *
+     * The server is down for longer than the link timeout (the survivor is shown the leave before it is started again),
+     * so the profile has the survivor see the user leave and return (R61): the join that follows the restart cannot
+     * hide an outage that the survivor has already been shown.
      */
     @Test
-    void survivorSeesReturningUserOnceAfterSeeingThemLeave() {
+    @Tag("fmuc-R15")
+    @Tag("fmuc-R52")
+    @Tag("fmuc-R61")
+    void survivorSeesReturningUserOnce() {
         Assertions.assertAll(
-                () -> Assertions.assertTrue(sawLeaveThenReturn, context() + survivor.nickname + " in " + survivorRoom()
-                        + " expected to see " + returningNickname + " leave and then come back, but received the presences "
+                () -> Assertions.assertTrue(survivorSeesReturningUser, context() + survivor.nickname + " in " + survivorRoom()
+                        + " expected to see " + returningNickname + " among the occupants, but received the presences "
                         + survivor.describePresencesOf(returningNickname) + " from them since the server went down. The occupants they saw: "
                         + survivorOccupantsAfterReturn + "."),
+                () -> Assertions.assertTrue(sawLeaveThenReturn, context() + survivor.nickname + " in " + survivorRoom() + " expected to be shown "
+                        + returningNickname + " leaving while the server was down and returning afterwards, but received the presences "
+                        + survivor.describePresencesOf(returningNickname) + " from them since the server went down."),
                 () -> Assertions.assertEquals(1, survivorServerEntries, context() + "a moderator of " + survivorRoom()
                         + " who asked for the room's moderators and participants expected to be told of one occupant named "
                         + returningNickname + ", but was told of " + survivorServerEntries + "."));
     }
 
     /**
-     * While the other server is down, the survivor sees its occupants leave the room, within
-     * 30 seconds: the survivor's server can tell, as the connections from the other
-     * server close as it goes down.
+     * While the other server is down, in a room where nobody speaks, the survivor is shown the users of the other room
+     * leaving, within the time that {@link #leaveWithin()} allows for the way the server went down (R58, R59, R61 of
+     * the profile of the FMUC rework). When the server crashed or its host failed, nothing announces the leave, so it is
+     * shown no sooner than the link timeout after the server went down (R57). A server that is stopped in an orderly way
+     * may announce its users' leaves as their sessions end (R21), which the survivor is rightly shown at once.
      */
     @Test
-    void survivorSeesOccupantsOfDownServerLeaveWhileItIsDown() {
-        Assertions.assertTrue(sawLeaveWhileDown, "After " + restartedDescription() + " " + failure().down + ", " + survivor.nickname
-                + " in " + survivorRoom() + " expected to see " + returningNickname + ", who was in " + restartedRoom()
-                + ", leave the room, but still saw them " + SERVER_DOWN_OBSERVATION.toSeconds() + " seconds later.");
+    @Tag("fmuc-R57")
+    @Tag("fmuc-R58")
+    @Tag("fmuc-R59")
+    @Tag("fmuc-R61")
+    void survivorIsShownTheOtherServersUsersLeavingWhileItIsDown() {
+        Assertions.assertNotNull(leaveSeenAfter, "After " + restartedDescription() + " " + failure().down + ", " + survivor.nickname
+                + " in " + survivorRoom() + " expected to be shown " + returningNickname + ", who was in " + restartedRoom()
+                + ", leaving within " + leaveWithin().toSeconds() + " seconds, but still saw them. The occupants they saw: " + survivor.describeOccupants() + ".");
+        if (failure() != Failure.STOP) {
+            Assertions.assertTrue(leaveSeenAfter.compareTo(LINK_TIMEOUT.minusSeconds(1)) >= 0, "After " + restartedDescription() + " " + failure().down + ", "
+                    + survivor.nickname + " in " + survivorRoom() + " was shown " + returningNickname + " leaving after " + leaveSeenAfter.toMillis()
+                    + " ms, before the link timeout of " + LINK_TIMEOUT.toSeconds() + " seconds had passed since the server went down.");
+        }
+    }
+
+    /**
+     * Once the survivor has been shown the other side leaving, the Federation page of the survivor's room shows that the
+     * federation is no longer standing: when the survivor's room is the joining room, Waiting or Joining, as it goes on
+     * trying to join again (R14, R59); when it is the joined room, it no longer lists the federation, which it forgot
+     * when the link timeout passed (R59).
+     */
+    @Test
+    @Tag("fmuc-R59")
+    @Tag("fmuc-R71")
+    void survivorsFederationPageShowsTheFederationEndedWhileOtherServerIsDown() {
+        final String expected = restartsJoiningServer()
+                ? "no longer to list its federation with the other room"
+                : "its federation with the other room as Waiting or Joining";
+        Assertions.assertTrue(federationEndedAsExpected(), "After " + restartedDescription() + " " + failure().down + " and " + survivor.nickname
+                + " was shown its users leaving, the Federation page of " + survivorRoom() + " was expected to show " + expected
+                + ", but showed " + (survivorFederationStateAfterLeave == null ? "no federation with it" : "it as " + survivorFederationStateAfterLeave)
+                + ": " + survivorFederationPageAfterLeave);
     }
 
     /**
      * Restores the environment after the last test of the class, whether the scenario succeeded or not: the link is
-     * released, both servers are running, the users leave, and federation of both rooms is switched off and on again.
+     * released, both servers are running, the users leave, and federation of both rooms is switched off and on again; last,
+     * the server-to-server sessions start again over a clean link, and both servers reach each other
+     * ({@link #restoreServerToServer}).
      */
     @AfterAll
     void restoreAfterScenario() throws Exception {
@@ -323,6 +480,7 @@ public abstract class BaseFmucRestartIT extends BaseFmucIT {
         }
         attempt(problems, this::leaveAll);
         attempt(problems, BaseFmucIT::resetFederation);
+        restoreServerToServer(problems);
         throwIfAny(problems);
     }
 }
