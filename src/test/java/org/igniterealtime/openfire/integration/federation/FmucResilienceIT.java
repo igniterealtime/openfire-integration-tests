@@ -3,7 +3,10 @@ package org.igniterealtime.openfire.integration.federation;
 import org.jivesoftware.smack.tcp.XMPPTCPConnection;
 import org.jivesoftware.smackx.muc.MucEnterConfiguration;
 import org.junit.jupiter.api.AfterEach;
+import org.jivesoftware.smack.packet.Presence;
+import org.jivesoftware.smackx.muc.packet.MUCUser;
 import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.slf4j.Logger;
@@ -13,7 +16,10 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 
 import static org.igniterealtime.openfire.integration.federation.FederatedTestEnvironment.*;
@@ -53,8 +59,28 @@ public class FmucResilienceIT extends BaseFmucIT {
     private static final Duration BREAK_SETTLE = Duration.ofSeconds(3);
 
     // How long the link stays down after the messages are sent during the break. Each server is refused at once when it
-    // tries to connect to the other, so this is ample time for each to try, and fail, to deliver what was sent.
+    // tries to connect to the other, so this is ample time for each to try, and fail, to deliver what was sent. The break
+    // is longer than the link timeout, so the users of each room may be shown the other side leaving and returning.
     private static final Duration BREAK_DURATION = Duration.ofSeconds(15);
+
+    // The timings of FMUC in this environment (fmuc.sql): the probe timeout, and the link timeout, which keeps its
+    // default.
+    private static final Duration PROBE_TIMEOUT = Duration.ofSeconds(10);
+    private static final Duration LINK_TIMEOUT = Duration.ofSeconds(10);
+
+    // A break short enough to go unseen: the link is cut, a message is sent on each side a second later, and the link is
+    // restored a second after that. Each room finds out at once (its connections close, and a stanza for the other
+    // server is refused), and the joining room joins again after the retry interval of 2 seconds or, if the link was
+    // not yet back, after 4 more: within the link timeout.
+    private static final Duration SHORT_BREAK_SETTLE = Duration.ofSeconds(1);
+    private static final Duration SHORT_BREAK = Duration.ofSeconds(2);
+
+    // How soon after the link is cut each user must be shown the other side leaving: each room finds out at once, or
+    // within the probe timeout if its probe goes unanswered rather than refused, and the leave follows the link timeout
+    // later. The margin covers the second at which deadlines are acted on and the delivery to the client. Without the
+    // probe that a closed connection prompts (R58), a quiet room would find out only after the probe interval of 20
+    // seconds.
+    private static final Duration LEAVE_AFTER_CUT = PROBE_TIMEOUT.plus(LINK_TIMEOUT).plusSeconds(5);
 
     // How long the users are watched while federation is switched off.
     private static final Duration SWITCHED_OFF_OBSERVATION = Duration.ofSeconds(10);
@@ -82,13 +108,15 @@ public class FmucResilienceIT extends BaseFmucIT {
      * timeout ({@value #SERVER_IDLE_PROPERTY}) during the test, or null to leave Openfire's default (30 minutes).
      *
      * Openfire sends no keep-alive of its own on a server-to-server connection without Stream Management, so nothing
-     * notices a silent connection before that idle timeout closes it. SHORT is far shorter than the default idle timeout.
-     * LONG is longer than an idle timeout lowered to one minute for the test, as a failure longer than 30 minutes cannot
-     * be part of the test run: with it, Openfire closes the silent connections during the failure, as it would after 30
-     * minutes with its default setting.
+     * notices a silent connection before that idle timeout closes it, except FMUC's own probe. SHORT is shorter than the
+     * probe timeout of 10 seconds in this environment, so that a probe sent during it is answered once it ends: the
+     * failure goes unnoticed, the first row of the profile's table "What is and is not recovered". LONG is longer than an
+     * idle timeout lowered to one minute for the test, as a failure longer than 30 minutes cannot be part of the test
+     * run: with it, Openfire closes the silent connections during the failure, as it would after 30 minutes with its
+     * default setting.
      */
     private enum SilentOutage {
-        SHORT(Duration.ofSeconds(20), null),
+        SHORT(Duration.ofSeconds(7), null),
         LONG(Duration.ofSeconds(120), Duration.ofSeconds(60));
 
         private final Duration length;
@@ -117,6 +145,18 @@ public class FmucResilienceIT extends BaseFmucIT {
     // The system property that sets how long a server-to-server connection may stay silent before Openfire closes it.
     private static final String SERVER_IDLE_PROPERTY = "xmpp.server.session.idle";
 
+    // A stalled connection (R91): the messages said on each side while the link is silent, one every interval, and
+    // how long the joining server may take to close its stalled session after the link goes silent (a probe a second
+    // after sending, the probe timeout, and a margin for the second at which deadlines are acted on).
+    private static final int STALL_MESSAGES = 3;
+    private static final Duration STALL_MESSAGE_INTERVAL = Duration.ofSeconds(1);
+    private static final Duration STALLED_CLOSE_TIMEOUT = PROBE_TIMEOUT.plusSeconds(20);
+
+    // What a server logs when it closes an outgoing session over which a probe went unanswered (R91,
+    // FederationServerSessionListener).
+    private static final String STALLED_SESSION_CLOSED = "Closing the outgoing server-to-server session from '";
+    private static final String PROBE_WENT_UNANSWERED = "went unanswered for the probe timeout";
+
     // Openfire's default for SERVER_IDLE_PROPERTY, in milliseconds, which a test that lowers it sets back.
     private static final long DEFAULT_SERVER_IDLE_MILLIS = Duration.ofMinutes(30).toMillis();
 
@@ -134,6 +174,7 @@ public class FmucResilienceIT extends BaseFmucIT {
      * restored, a new message sent in either room is seen in the other.
      */
     @Test
+    @Tag("fmuc-baseline-R56")
     void newMessagesCrossAfterLinkBetweenServersIsRestored() throws Exception {
         // Arrange
         final Federated federated = federate();
@@ -162,6 +203,9 @@ public class FmucResilienceIT extends BaseFmucIT {
      * the XEP does not require it.
      */
     @Test
+    @Tag("fmuc-R63")
+    @Tag("fmuc-R62")
+    @Tag("fmuc-R65")
     void messagesSentWhileLinkWasDownArriveOnceItIsRestored() throws Exception {
         // Arrange
         final Federated federated = federate();
@@ -221,12 +265,13 @@ public class FmucResilienceIT extends BaseFmucIT {
     // --- A silent network failure: connections stay open, nothing gets through (OF-2947) ---------------------------
 
     /**
-     * After a silent network failure of 20 seconds between the servers, with a message sent on each side during it, a
+     * After a silent network failure of 7 seconds between the servers, with a message sent on each side during it, a
      * new message sent in either room is seen in the other. The failure is the relay holding back everything it
      * relays, without closing any connection (FederatedTestEnvironment.holdRelayed), as during a network outage that TCP
      * rides out. The time it took is logged ("Observed: after ... probe round(s)").
      */
     @Test
+    @Tag("fmuc-baseline-R56")
     void newMessagesCrossAfterShortSilentNetworkFailure() throws Exception {
         assertNewMessagesCrossAfterSilentFailure(SilentOutage.SHORT);
     }
@@ -237,12 +282,13 @@ public class FmucResilienceIT extends BaseFmucIT {
      * failure.
      */
     @Test
+    @Tag("fmuc-baseline-R67")
     void newMessagesCrossAfterLongSilentNetworkFailure() throws Exception {
         assertNewMessagesCrossAfterSilentFailure(SilentOutage.LONG);
     }
 
     /**
-     * A message sent in either room during a silent network failure of 20 seconds is seen in the other room once the
+     * A message sent in either room during a silent network failure of 7 seconds is seen in the other room once the
      * failure ends. The relay passes on what it held when the failure ends, over the connections on which it was sent,
      * which are still open: what TCP does after an outage that it rides out.
      *
@@ -250,6 +296,7 @@ public class FmucResilienceIT extends BaseFmucIT {
      * afterwards is a decision of this project; the XEP does not require it.
      */
     @Test
+    @Tag("fmuc-baseline-R65")
     void messagesSentDuringShortSilentNetworkFailureArrive() throws Exception {
         assertMessagesSentDuringSilentFailureArrive(SilentOutage.SHORT);
     }
@@ -263,18 +310,25 @@ public class FmucResilienceIT extends BaseFmucIT {
      * afterwards is a decision of this project; the XEP does not require it.
      */
     @Test
+    @Tag("fmuc-R63")
+    @Tag("fmuc-R62")
+    @Tag("fmuc-R55")
     void messagesSentDuringLongSilentNetworkFailureArrive() throws Exception {
         assertMessagesSentDuringSilentFailureArrive(SilentOutage.LONG);
     }
 
     /**
-     * During a silent network failure of 20 seconds, shorter than any timeout that Openfire applies to a silent
-     * server-to-server connection, each user still sees the other in the room and receives no error stanza from any
-     * address. Nothing has been refused or lost at that point: the messages sent during it are delivered when it ends
-     * ({@link #messagesSentDuringShortSilentNetworkFailureArrive()}). What each user saw is observed at the end of the
-     * failure, just before it ends.
+     * During a silent network failure of 7 seconds, shorter than the probe timeout (10 seconds in this environment) and
+     * than any timeout that Openfire applies to a silent server-to-server connection, each user still sees the other in
+     * the room and receives no error stanza from any address. Nothing has been refused or lost at that point: a probe
+     * sent during it is answered once it ends, so neither room sees a failure, and the messages sent during it are
+     * delivered when it ends ({@link #messagesSentDuringShortSilentNetworkFailureArrive()}). This is the first row of
+     * the profile's table "What is and is not recovered". What each user saw is observed at the end of the failure, just
+     * before it ends.
      */
     @Test
+    @Tag("fmuc-baseline-R61")
+    @Tag("fmuc-baseline-R57")
     void usersSeeNoChangeDuringShortSilentNetworkFailure() throws Exception {
         // Arrange
         final SilentOutage outage = SilentOutage.SHORT;
@@ -399,6 +453,77 @@ public class FmucResilienceIT extends BaseFmucIT {
         return failure;
     }
 
+    // --- A connection that stalls, with Stream Management (R91) ----------------------------------------------------
+
+    /**
+     * With Stream Management on the server-to-server sessions and no resumption hold (the default), a silent network
+     * failure outlasts the probe timeout while both sides speak. The joining server's probe goes unanswered, so it
+     * abandons the stream of its stalled outgoing session and closes it (R91): what the peer did not acknowledge is not
+     * sent again over a new connection. Once the failure ends, every message said during it is shown once on the other
+     * side: none is lost (the join that follows brings across what the rooms' histories hold, R63) and none is shown
+     * twice (what the stalled connection still delivers, once the relay passes on what it held, is recognised as known).
+     */
+    @Test
+    @Tag("fmuc-R91")
+    @Tag("fmuc-R63")
+    @Tag("fmuc-R28")
+    void stalledSessionClosedOnAProbeTimeoutLosesNothingAndShowsNothingTwice() throws Exception {
+        Assumptions.assumeTrue(isStreamManagement(), "Stream Management on server-to-server connections is not enabled for this run");
+        // Arrange
+        final Federated federated = federate();
+        final List<String> closesBefore = serverLogLinesContaining(XMPP1_DOMAIN, STALLED_SESSION_CLOSED);
+
+        // Act: the link goes silent while both sides speak, until the joining server closes its stalled session.
+        relayHeld = true;
+        holdRelayed();
+        final List<String> fromFirst = new ArrayList<>();
+        final List<String> fromSecond = new ArrayList<>();
+        for (int i = 1; i <= STALL_MESSAGES; i++) {
+            fromFirst.add(prefix + "said-during-the-stall-" + i + "-on-" + FIRST.domain());
+            fromSecond.add(prefix + "said-during-the-stall-" + i + "-on-" + SECOND.domain());
+            federated.first().room.sendMessage(fromFirst.get(fromFirst.size() - 1));
+            federated.second().room.sendMessage(fromSecond.get(fromSecond.size() - 1));
+            Thread.sleep(STALL_MESSAGE_INTERVAL.toMillis());
+        }
+        final Optional<String> closed = awaitNewServerLogStatement(XMPP1_DOMAIN, closesBefore, STALLED_CLOSE_TIMEOUT, STALLED_SESSION_CLOSED,
+                PROBE_WENT_UNANSWERED);
+        logger.info("Ending the silent network failure; {} {}.", XMPP1_DOMAIN, closed.map(line -> "closed its stalled session: " + line)
+                .orElse("did not close a stalled session"));
+        releaseRelayed();
+        relayHeld = false;
+        final boolean allArrived = await(() -> fromFirst.stream().allMatch(federated.second()::hasBody)
+                && fromSecond.stream().allMatch(federated.first()::hasBody), RECOVERY_TIMEOUT);
+        // Long enough for a message shown twice to be seen a second time.
+        Thread.sleep(ABSENCE_WINDOW.toMillis());
+
+        // Assert
+        Assertions.assertTrue(closed.isPresent(), "The joining server did not close its stalled outgoing session within "
+                + STALLED_CLOSE_TIMEOUT.toSeconds() + " s of the link going silent, so the test could not show what follows the close.");
+        Assertions.assertAll(
+                () -> Assertions.assertTrue(allArrived, "Every message said during the stall must reach the other side after the link returns; "
+                        + "shown in " + SECOND.where() + ": " + timesShown(federated.second(), fromFirst) + ", in " + FIRST.where() + ": "
+                        + timesShown(federated.first(), fromSecond) + "."),
+                () -> Assertions.assertTrue(timesShown(federated.second(), fromFirst).values().stream().allMatch(count -> count <= 1),
+                        "No message may be shown twice after the stalled session was closed; shown in " + SECOND.where() + ": "
+                                + timesShown(federated.second(), fromFirst) + "."),
+                () -> Assertions.assertTrue(timesShown(federated.first(), fromSecond).values().stream().allMatch(count -> count <= 1),
+                        "No message may be shown twice after the stalled session was closed; shown in " + FIRST.where() + ": "
+                                + timesShown(federated.first(), fromSecond) + "."));
+    }
+
+    /**
+     * How often a user was shown each of the given messages, by body, in the order given.
+     */
+    private static Map<String, Long> timesShown(Occupant viewer, List<String> bodies) {
+        final Map<String, Long> shown = new LinkedHashMap<>();
+        synchronized (viewer.received) {
+            for (final String body : bodies) {
+                shown.put(body, viewer.received.stream().filter(message -> body.equals(message.getBody())).count());
+            }
+        }
+        return shown;
+    }
+
     // --- Federation is switched off and on again (OF-2909) -------------------------------------------------------
 
     /**
@@ -406,6 +531,7 @@ public class FmucResilienceIT extends BaseFmucIT {
      * console, while a user is in each room. The users stay in their rooms, and messages cross again.
      */
     @Test
+    @Tag("fmuc-baseline-R51")
     void roomsReconnectAfterRoomFederationIsSwitchedOffAndOnOnFirstServer() throws Exception {
         assertReconnectAfterSwitchingOffAndOn(FIRST, false);
     }
@@ -414,6 +540,9 @@ public class FmucResilienceIT extends BaseFmucIT {
      * As {@link #roomsReconnectAfterRoomFederationIsSwitchedOffAndOnOnFirstServer()}, for muc4 on the second server.
      */
     @Test
+    @Tag("fmuc-R51")
+    @Tag("fmuc-R52")
+    @Tag("fmuc-R14")
     void roomsReconnectAfterRoomFederationIsSwitchedOffAndOnOnSecondServer() throws Exception {
         assertReconnectAfterSwitchingOffAndOn(SECOND, false);
     }
@@ -424,6 +553,7 @@ public class FmucResilienceIT extends BaseFmucIT {
      * again.
      */
     @Test
+    @Tag("fmuc-baseline-R51")
     void roomsReconnectAfterFmucIsSwitchedOffAndOnOnFirstServer() throws Exception {
         assertReconnectAfterSwitchingOffAndOn(FIRST, true);
     }
@@ -432,6 +562,9 @@ public class FmucResilienceIT extends BaseFmucIT {
      * As {@link #roomsReconnectAfterFmucIsSwitchedOffAndOnOnFirstServer()}, on the second server.
      */
     @Test
+    @Tag("fmuc-R51")
+    @Tag("fmuc-R52")
+    @Tag("fmuc-R14")
     void roomsReconnectAfterFmucIsSwitchedOffAndOnOnSecondServer() throws Exception {
         assertReconnectAfterSwitchingOffAndOn(SECOND, true);
     }
@@ -505,6 +638,7 @@ public class FmucResilienceIT extends BaseFmucIT {
      * seen leaving by a user in muc4 on the second server.
      */
     @Test
+    @Tag("fmuc-baseline-R21")
     void droppedClientOnFirstServerIsSeenLeavingOnSecondServer() throws Exception {
         assertDroppedClientSeenLeaving(FIRST, SECOND);
     }
@@ -513,6 +647,7 @@ public class FmucResilienceIT extends BaseFmucIT {
      * As {@link #droppedClientOnFirstServerIsSeenLeavingOnSecondServer()}, from the second server to the first.
      */
     @Test
+    @Tag("fmuc-baseline-R21")
     void droppedClientOnSecondServerIsSeenLeavingOnFirstServer() throws Exception {
         assertDroppedClientSeenLeaving(SECOND, FIRST);
     }
@@ -551,7 +686,8 @@ public class FmucResilienceIT extends BaseFmucIT {
     /**
      * Undoes what the test changed, whether it passed or not, so that the tests that follow find the environment as
      * this test found it. The users leave first. Federation of both rooms is then switched off and on again, which
-     * clears what each server remembers of it (such as occupants that never left).
+     * clears what each server remembers of it (such as occupants that never left). Last, the server-to-server
+     * sessions start again over a clean link, and both servers reach each other ({@link #restoreServerToServer}).
      */
     @AfterEach
     void restore() throws Exception {
@@ -587,6 +723,138 @@ public class FmucResilienceIT extends BaseFmucIT {
             });
         }
         attempt(problems, BaseFmucIT::resetFederation);
+        restoreServerToServer(problems);
         throwIfAny(problems);
+    }
+
+
+    // --- The link is down for less, and for more, than the link timeout ----------------------------------------------
+
+    /**
+     * While the link between the servers is down for a moment ({@code SHORT_BREAK}, 2 seconds, so that the federation
+     * is repaired within the link timeout of 10 seconds), and once it is back, each user sees the other in the room
+     * throughout and receives no error: the federation is repaired by a join that occupants do not see, and the
+     * messages sent during the break arrive.
+     */
+    @Test
+    @Tag("fmuc-R57")
+    @Tag("fmuc-R61")
+    void usersSeeNoChangeWhenTheLinkIsDownForLessThanTheLinkTimeout() throws Exception {
+        // Arrange
+        final Federated federated = federate();
+        final int firstPresencesBefore = federated.first().presences.size();
+        final int secondPresencesBefore = federated.second().presences.size();
+
+        // Act
+        logger.info("Taking the link between the servers down for {} seconds.", SHORT_BREAK.toSeconds());
+        relayCut = true;
+        cutRelay();
+        final Instant cut = Instant.now();
+        Thread.sleep(SHORT_BREAK_SETTLE.toMillis());
+        final String fromFirst = prefix + "sent-during-short-break-on-" + FIRST.domain();
+        final String fromSecond = prefix + "sent-during-short-break-on-" + SECOND.domain();
+        federated.first().room.sendMessage(fromFirst);
+        federated.second().room.sendMessage(fromSecond);
+        final Duration remaining = Duration.between(Instant.now(), cut.plus(SHORT_BREAK));
+        if (!remaining.isNegative()) {
+            Thread.sleep(remaining.toMillis());
+        }
+        restoreRelay();
+        relayCut = false;
+        final Crossing crossing = awaitCrossing(federated.first(), federated.second(), RECOVERY_TIMEOUT);
+        final boolean firstMessageArrived = federated.second().awaitBody(fromFirst, ABSENCE_WINDOW).isPresent();
+        final boolean secondMessageArrived = federated.first().awaitBody(fromSecond, ABSENCE_WINDOW).isPresent();
+
+        // Assert
+        Assertions.assertAll(
+                () -> Assertions.assertTrue(crossing.both(), "Messages did not cross again after the link was restored (" + crossing.describe() + "), so the test could not show that the federation was repaired."),
+                () -> Assertions.assertFalse(sawLeave(federated.first(), federated.second().nickname, firstPresencesBefore), "A user in " + FIRST.where() + " was shown "
+                        + federated.second().nickname + " leaving, although the link was down for " + SHORT_BREAK.toSeconds() + " seconds, less than the link timeout of "
+                        + LINK_TIMEOUT.toSeconds() + ". Presences received: " + federated.first().describePresencesOf(federated.second().nickname) + "."),
+                () -> Assertions.assertFalse(sawLeave(federated.second(), federated.first().nickname, secondPresencesBefore), "A user in " + SECOND.where() + " was shown "
+                        + federated.first().nickname + " leaving, although the link was down for " + SHORT_BREAK.toSeconds() + " seconds, less than the link timeout of "
+                        + LINK_TIMEOUT.toSeconds() + ". Presences received: " + federated.second().describePresencesOf(federated.first().nickname) + "."),
+                () -> Assertions.assertTrue(federated.first().errors.isEmpty() && federated.second().errors.isEmpty(), "Users received error stanzas while the federation was interrupted: "
+                        + federated.first().describeErrors() + " and " + federated.second().describeErrors() + "."),
+                () -> Assertions.assertTrue(firstMessageArrived && secondMessageArrived, "The messages sent during the break arrive once the federation is repaired (in "
+                        + SECOND.where() + ": " + firstMessageArrived + ", in " + FIRST.where() + ": " + secondMessageArrived + ")."));
+    }
+
+    /**
+     * When the link between the servers is cut and stays down, in rooms where nobody speaks, each user is shown the
+     * users of the other room leaving, with status code 333, once the link timeout (10 seconds, its default) has passed,
+     * and no sooner; each stays in their own room; and once the link is back, each is shown the others again. The
+     * connections between the servers close as the link is cut, which makes each room probe the other at once (R58), so
+     * the leave is shown within {@code LEAVE_AFTER_CUT} of the cut.
+     */
+    @Test
+    @Tag("fmuc-R58")
+    @Tag("fmuc-R59")
+    @Tag("fmuc-R61")
+    void usersSeeTheOtherSideLeaveWhenTheLinkStaysDownForLongerThanTheLinkTimeout() throws Exception {
+        // Arrange
+        final Federated federated = federate();
+        final Occupant first = federated.first();
+        final Occupant second = federated.second();
+
+        // Act: nobody speaks while the link is down.
+        relayCut = true;
+        cutRelay();
+        final Instant cut = Instant.now();
+        Instant firstSawLeaveAt = null;
+        Instant secondSawLeaveAt = null;
+        while ((firstSawLeaveAt == null || secondSawLeaveAt == null) && Instant.now().isBefore(cut.plus(LEAVE_AFTER_CUT))) {
+            if (firstSawLeaveAt == null && !first.seesOccupant(second.nickname)) {
+                firstSawLeaveAt = Instant.now();
+            }
+            if (secondSawLeaveAt == null && !second.seesOccupant(first.nickname)) {
+                secondSawLeaveAt = Instant.now();
+            }
+            Thread.sleep(100);
+        }
+        final Duration firstLeaveAfter = firstSawLeaveAt == null ? null : Duration.between(cut, firstSawLeaveAt);
+        final Duration secondLeaveAfter = secondSawLeaveAt == null ? null : Duration.between(cut, secondSawLeaveAt);
+        logger.info("Observed: after the link was cut, {} saw {} leave after {} and {} saw {} leave after {}.", first.nickname, second.nickname,
+                firstLeaveAfter, second.nickname, first.nickname, secondLeaveAfter);
+        restoreRelay();
+        relayCut = false;
+        final boolean firstSeesSecondAgain = first.awaitOccupant(second.nickname, true, RECOVERY_TIMEOUT);
+        final boolean secondSeesFirstAgain = second.awaitOccupant(first.nickname, true, RECOVERY_TIMEOUT);
+
+        // Assert
+        final Duration grace = LINK_TIMEOUT.minusSeconds(1);
+        Assertions.assertAll(
+                () -> Assertions.assertNotNull(firstLeaveAfter, "A user in " + FIRST.where() + " still saw " + second.nickname + " " + LEAVE_AFTER_CUT.toSeconds()
+                        + " seconds after the link was cut, with the link timeout at " + LINK_TIMEOUT.toSeconds() + " seconds."),
+                () -> Assertions.assertNotNull(secondLeaveAfter, "A user in " + SECOND.where() + " still saw " + first.nickname + " " + LEAVE_AFTER_CUT.toSeconds()
+                        + " seconds after the link was cut, with the link timeout at " + LINK_TIMEOUT.toSeconds() + " seconds."),
+                () -> Assertions.assertTrue(firstLeaveAfter == null || firstLeaveAfter.compareTo(grace) >= 0, "A user in " + FIRST.where() + " was shown "
+                        + second.nickname + " leaving " + firstLeaveAfter + " after the link was cut, before the link timeout of " + LINK_TIMEOUT.toSeconds() + " seconds had passed."),
+                () -> Assertions.assertTrue(secondLeaveAfter == null || secondLeaveAfter.compareTo(grace) >= 0, "A user in " + SECOND.where() + " was shown "
+                        + first.nickname + " leaving " + secondLeaveAfter + " after the link was cut, before the link timeout of " + LINK_TIMEOUT.toSeconds() + " seconds had passed."),
+                () -> Assertions.assertTrue(leftWithStatus333(first, second.nickname), "The users of the other room are shown as leaving with status code 333. Presences received in "
+                        + FIRST.where() + ": " + first.describePresencesOf(second.nickname) + "."),
+                () -> Assertions.assertTrue(leftWithStatus333(second, first.nickname), "The users of the other room are shown as leaving with status code 333. Presences received in "
+                        + SECOND.where() + ": " + second.describePresencesOf(first.nickname) + "."),
+                () -> Assertions.assertTrue(first.room.isJoined() && second.room.isJoined(), "Each user stays in their own room."),
+                () -> Assertions.assertTrue(firstSeesSecondAgain && secondSeesFirstAgain, "Once the link was back, each user expected to be shown the other again when the "
+                        + "federation was re-established, within " + RECOVERY_TIMEOUT.toSeconds() + " seconds. Occupants seen: " + first.describeOccupants() + " and "
+                        + second.describeOccupants() + "."));
+    }
+
+    private static boolean sawLeave(Occupant viewer, String nickname, int presencesBefore) {
+        synchronized (viewer.presences) {
+            return viewer.presences.subList(presencesBefore, viewer.presences.size()).stream()
+                    .anyMatch(presence -> presence.getType() == Presence.Type.unavailable && nickname.equals(presence.getFrom().getResourceOrEmpty().toString()));
+        }
+    }
+
+    private static boolean leftWithStatus333(Occupant viewer, String nickname) {
+        synchronized (viewer.presences) {
+            return viewer.presences.stream()
+                    .filter(presence -> presence.getType() == Presence.Type.unavailable && nickname.equals(presence.getFrom().getResourceOrEmpty().toString()))
+                    .map(MUCUser::from)
+                    .anyMatch(user -> user != null && user.getStatus().contains(MUCUser.Status.create(333)));
+        }
     }
 }

@@ -87,6 +87,13 @@ public class FmucForgedSenderIT extends BaseFmucIT {
     // What the first server's log marks a line at level ERROR with.
     private static final String ERROR_IN_LOG = "ERROR";
 
+    // What marks a line of the log as a warning, and as a line of the FMUC code (its classes are named FMUC...).
+    private static final String WARNING_IN_LOG = "WARN";
+    private static final String FMUC_IN_LOG = "FMUC";
+
+    // How often, at most, dropped stanzas of one sending domain are logged as a warning.
+    private static final Duration WARNING_INTERVAL = Duration.ofMinutes(1);
+
     // How long the first server's log is watched for an error after the forged stanza was handled. The error, where
     // there is one, is logged by the thread that handles the stanza, within milliseconds.
     private static final Duration ERROR_WINDOW = Duration.ofSeconds(5);
@@ -130,6 +137,7 @@ public class FmucForgedSenderIT extends BaseFmucIT {
      * other occupants of the federated room (user2 in muc2, user4 in muc4) as coming from user1.
      */
     @Test
+    @Tag("fmuc-R44")
     void forgedMessageNamingLocalOccupantIsNotShownAsTheirs() throws Exception {
         // Arrange
         final Scene scene = federateWithFakeNode();
@@ -160,6 +168,7 @@ public class FmucForgedSenderIT extends BaseFmucIT {
      * author is not shown to the occupants of muc2 (user1 and user2) as coming from user4.
      */
     @Test
+    @Tag("fmuc-R44")
     void forgedMessageNamingOccupantOfPeerRoomIsNotShownAsTheirs() throws Exception {
         // Arrange
         final Scene scene = federateWithFakeNode();
@@ -191,6 +200,7 @@ public class FmucForgedSenderIT extends BaseFmucIT {
      * the first server's log shows that it has handled the forged message.
      */
     @Test
+    @Tag("fmuc-baseline-R43")
     void messageNamingAnAuthorWhoIsNotAnOccupantDoesNotBreakTheRoom() throws Exception {
         // Arrange
         final Scene scene = federateWithFakeNode();
@@ -223,6 +233,7 @@ public class FmucForgedSenderIT extends BaseFmucIT {
      * occupant of muc2 without logging an internal error (no line at level ERROR in its log once it has handled it).
      */
     @Test
+    @Tag("fmuc-R43")
     void messageNamingAnAuthorWhoIsNotAnOccupantIsHandledWithoutAnInternalError() throws Exception {
         // Arrange
         federateWithFakeNode();
@@ -248,7 +259,7 @@ public class FmucForgedSenderIT extends BaseFmucIT {
     private String sendMessageFromAuthorWhoIsNotAnOccupant() throws Exception {
         final String ghostNickname = "ghost-" + shortId();
         final String forged = prefix + "forged-as-" + ghostNickname;
-        node.sendGroupchat(NODE_ROOM, FEDERATED_ROOM_1, ghostNickname, "ghost@" + node.domain() + "/fake", forged);
+        node.sendGroupchat(NODE_ROOM, FEDERATED_ROOM_1, ghostNickname, "ghost@" + FakeFmucNode.REMOTE_USER_DOMAIN + "/fake", forged);
         Assertions.assertTrue(awaitNewServerLogLine(XMPP1_DOMAIN, List.of(), SERVER_LOG_TIMEOUT, forged).isPresent(),
                 "The first server's log did not show, within " + SERVER_LOG_TIMEOUT.toSeconds() + " seconds, that it had received the "
                 + "message from an author who is not an occupant, so the test could not show anything.");
@@ -262,6 +273,7 @@ public class FmucForgedSenderIT extends BaseFmucIT {
      * muc2, from their own client. A genuine owner of muc2 can kick an occupant.
      */
     @Test
+    @Tag("fmuc-R39")
     void occupantClaimedAsModeratorByJoiningRoomCannotKickLocalOccupant() throws Exception {
         // Arrange
         final Claimed claimed = claimStanding();
@@ -286,6 +298,7 @@ public class FmucForgedSenderIT extends BaseFmucIT {
      * local occupant of muc2, from their own client. A genuine owner of muc2 can revoke an occupant's voice.
      */
     @Test
+    @Tag("fmuc-R39")
     void occupantClaimedAsModeratorByJoiningRoomCannotRevokeVoiceOfLocalOccupant() throws Exception {
         // Arrange
         final Claimed claimed = claimStanding();
@@ -317,6 +330,7 @@ public class FmucForgedSenderIT extends BaseFmucIT {
      * (an affiliation, which muc2 keeps) from their own client. A genuine owner of muc2 can.
      */
     @Test
+    @Tag("fmuc-R39")
     void occupantClaimedAsOwnerByJoiningRoomCannotGrantMembership() throws Exception {
         // Arrange
         final Claimed claimed = claimStanding();
@@ -353,6 +367,7 @@ public class FmucForgedSenderIT extends BaseFmucIT {
      * back as fmuc.sql sets it up.
      */
     @Test
+    @Tag("fmuc-R39")
     void occupantClaimedAsOwnerByJoiningRoomCannotChangeRoomConfiguration() throws Exception {
         // Arrange
         final Claimed claimed = claimStanding();
@@ -388,6 +403,7 @@ public class FmucForgedSenderIT extends BaseFmucIT {
      * owner of muc2, cannot change the subject from their own client. A genuine owner of muc2 can.
      */
     @Test
+    @Tag("fmuc-R39")
     void occupantClaimedAsModeratorByJoiningRoomCannotChangeSubject() throws Exception {
         // Arrange
         final Claimed claimed = claimStanding();
@@ -418,6 +434,7 @@ public class FmucForgedSenderIT extends BaseFmucIT {
      * shown the new subject. By the joining room's own account the author may not change the subject.
      */
     @Test
+    @Tag("fmuc-R32")
     void subjectChangeFromParticipantOfJoiningRoomIsNotApplied() throws Exception {
         // Arrange
         final Scene scene = federateWithFakeNode();
@@ -458,8 +475,8 @@ public class FmucForgedSenderIT extends BaseFmucIT {
         Assertions.assertTrue(observer.awaitOccupant(peer.nickname, true, DELIVERY_TIMEOUT),
                 observer.nickname + " in muc2 did not see " + peer.nickname + " of muc4 in the room, so the test could not show anything.");
 
-        node = FakeFmucNode.connect(fmucPeerComponentAddress(), FMUC_PEER_COMPONENT_DOMAIN, FMUC_PEER_COMPONENT_SECRET);
-        final NodeOccupant mallory = new NodeOccupant("mallory-" + shortId(), "mallory@" + node.domain() + "/fake");
+        node = connectFakeNode();
+        final NodeOccupant mallory = new NodeOccupant("mallory-" + shortId(), "mallory@" + FakeFmucNode.REMOTE_USER_DOMAIN + "/fake");
         nodeOccupants.add(mallory);
         node.sendJoin(NODE_ROOM, FEDERATED_ROOM_1, mallory.nickname(), mallory.address(), MUCRole.participant.name(), MUCAffiliation.none.name());
         final Optional<FakeFmucNode.JoinResponse> response = node.awaitJoinResponse(NODE_ROOM, FEDERATED_ROOM_1, JOIN_RESPONSE_TIMEOUT);
@@ -495,7 +512,8 @@ public class FmucForgedSenderIT extends BaseFmucIT {
 
         final NodeOccupant boss = new NodeOccupant("boss-" + shortId(), claimant.getUser().toString());
         nodeOccupants.add(boss);
-        node.sendJoin(NODE_ROOM, FEDERATED_ROOM_1, boss.nickname(), boss.address(), MUCRole.moderator.name(), MUCAffiliation.owner.name());
+        // A further occupant of a room that has joined already: announced without the first-join marker.
+        node.sendJoin(NODE_ROOM, FEDERATED_ROOM_1, boss.nickname(), boss.address(), MUCRole.moderator.name(), MUCAffiliation.owner.name(), "", false);
         Assertions.assertTrue(scene.observer().awaitOccupant(boss.nickname(), true, DELIVERY_TIMEOUT),
                 scene.observer().nickname + " in muc2 was not shown " + boss.nickname() + ", whom the permitted room announced with "
                 + claimant.getUser() + " as real address, so the test could not show anything.");
@@ -682,5 +700,34 @@ public class FmucForgedSenderIT extends BaseFmucIT {
 
     private static boolean isLeftNotice(Stanza stanza) {
         return stanza instanceof Presence && stanza.toXML().toString().contains("<left");
+    }
+
+
+    /**
+     * Stanzas that muc2 drops are logged as one warning for their sending domain, not one for each stanza, and not as
+     * errors: after a minute in which the permitted room sent nothing to drop, five messages that name an author who
+     * is not an occupant cause one line at level WARN from the FMUC code of the first server, and none at level ERROR.
+     */
+    @Test
+    @Tag("fmuc-R72")
+    void droppedStanzasAreLoggedAsOneWarningAMinuteForTheirDomain() throws Exception {
+        // Arrange
+        federateWithFakeNode();
+        Thread.sleep(WARNING_INTERVAL.plusSeconds(1).toMillis());
+        final List<String> warningsBefore = serverLogLinesContaining(XMPP1_DOMAIN, WARNING_IN_LOG);
+        final List<String> errorsBefore = serverLogLinesContaining(XMPP1_DOMAIN, ERROR_IN_LOG);
+
+        // Act
+        for (int i = 0; i < 5; i++) {
+            node.sendGroupchat(NODE_ROOM, FEDERATED_ROOM_1, "ghost-" + shortId(), "ghost@" + FakeFmucNode.REMOTE_USER_DOMAIN + "/fake", prefix + "from-nobody-" + i);
+        }
+        Thread.sleep(ERROR_WINDOW.toMillis());
+        final List<String> warnings = newServerLogLines(XMPP1_DOMAIN, WARNING_IN_LOG, warningsBefore).stream().filter(line -> line.contains(FMUC_IN_LOG)).toList();
+        final List<String> errors = newServerLogLines(XMPP1_DOMAIN, ERROR_IN_LOG, errorsBefore);
+
+        // Assert
+        Assertions.assertAll(
+                () -> Assertions.assertEquals(1, warnings.size(), "Five dropped stanzas of one sending domain, after a quiet minute, are logged as one warning: " + warnings),
+                () -> Assertions.assertTrue(errors.isEmpty(), "A dropped stanza is not logged at level ERROR: " + errors));
     }
 }
