@@ -90,8 +90,9 @@ directory: `target/failsafe-reports/dialback`, `target/failsafe-reports/sasl-ext
 chat), and only those, in the Failsafe execution `fmuc`, on a fresh federated environment in which the servers
 authenticate to each other with dialback. `xmpp.muc.room.fmuc.enabled` is true on both servers, and room `muc2` on the
 first server is federated with room `muc4` on the second (`muc2` joins `muc4`, in master-master mode). Each of the two
-lists the rooms that may join it (`fmucInboundNodes`, which the admin console does not show): `muc4` lists `muc2`, and
-`muc2` lists only a room of the tests' fake FMUC node (`permitted@fmuc-peer.xmpp2.localhost.example`, see below). Rooms
+lists the rooms that may join it (`fmucInboundNodes`, shown on the room's Federation page in the admin console):
+`muc4` lists `muc2`, and `muc2` lists only a room of the tests' fake FMUC node
+(`permitted@fmuc-peer.xmpp2.localhost.example`, see below). Rooms
 `muc1` and `muc3` are not federated. The SQL overlay `src/test/resources/docker/federation/fmuc.sql` sets this up.
 It also shortens the timings of an FMUC that probes the link between the rooms and repairs a federation after a
 failure (`xmpp.muc.room.fmuc.join.timeout`, `.retry.*`, `.link.*`), which the tests' expectations about the link
